@@ -1,4 +1,8 @@
-"""AST contract and Airflow 3.4.0 DagBag tests for Aula 1 DAGs."""
+"""AST contract and Airflow 3.4.0 DagBag tests for Aula 1 DAGs.
+
+The DAGs live in two directories: ``dags/`` holds the TaskFlow (``@dag``/``@task``) DAGs and
+``dags_classic/`` holds the classic ``with DAG(...)`` comparison DAGs.
+"""
 
 from __future__ import annotations
 
@@ -12,25 +16,29 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DAGS_DIR = REPO_ROOT / "dags"
 EXPECTED_DAG_FILES = {
     "cnpj_pipeline.py",
-    "cnpj_pipeline_classic.py",
-    "exemplo_basico_classic.py",
     "exemplo_basico_taskflow.py",
 }
 EXPECTED_DAG_IDS = {
     "cnpj_pipeline",
-    "cnpj_pipeline_classic",
-    "exemplo_basico_classic",
     "exemplo_basico_taskflow",
 }
 # DAGs written in the classic `with DAG(...)` style used for the aula comparison, as opposed to
-# the TaskFlow `@dag`/`@task` style every other DAG in this directory uses.
-CLASSIC_COMPARISON_DAG_FILES = {"cnpj_pipeline_classic.py", "exemplo_basico_classic.py"}
+# the TaskFlow `@dag`/`@task` style every DAG in `dags/` uses. They are kept apart on purpose.
+DAGS_CLASSIC_DIR = REPO_ROOT / "dags_classic"
+EXPECTED_CLASSIC_DAG_FILES = {
+    "cnpj_pipeline_classic.py",
+    "exemplo_basico_classic.py",
+}
+EXPECTED_CLASSIC_DAG_IDS = {
+    "cnpj_pipeline_classic",
+    "exemplo_basico_classic",
+}
 COMPARISON_EXAMPLE_TASK_IDS = {"inicio", "gerar_lote", "processar_lote", "resumo"}
 DISALLOWED_TOP_LEVEL_IMPORTS = {"psycopg", "httpx", "requests"}
 
 
-def _dag_files() -> list[Path]:
-    return sorted(p for p in DAGS_DIR.glob("*.py") if p.name != "__init__.py")
+def _dag_files(dags_dir: Path = DAGS_DIR) -> list[Path]:
+    return sorted(p for p in dags_dir.glob("*.py") if p.name != "__init__.py")
 
 
 def _top_level_import_roots(tree: ast.Module) -> set[str]:
@@ -105,20 +113,38 @@ def _has_top_level_io_calls(tree: ast.Module) -> bool:
 
 
 def test_dags_directory_matches_expected_set() -> None:
-    actual = {p.name for p in _dag_files()}
+    actual = {p.name for p in _dag_files(DAGS_DIR)}
     assert actual == EXPECTED_DAG_FILES
 
 
-@pytest.mark.parametrize("dag_file", _dag_files(), ids=lambda p: p.name)
+def test_dags_classic_directory_matches_expected_set() -> None:
+    actual = {p.name for p in _dag_files(DAGS_CLASSIC_DIR)}
+    assert actual == EXPECTED_CLASSIC_DAG_FILES
+
+
+@pytest.mark.parametrize("dag_file", _dag_files(DAGS_DIR), ids=lambda p: p.name)
 def test_dag_ast_contract(dag_file: Path) -> None:
     source = dag_file.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(dag_file))
-    if dag_file.name in CLASSIC_COMPARISON_DAG_FILES:
-        assert _has_with_dag_context(tree), f"{dag_file.name} must use `with DAG(...)`"
-        assert not _has_dag_decorator(tree), f"{dag_file.name} must not define any @dag"
-    else:
-        assert _has_dag_decorator(tree), f"{dag_file.name} must define at least one @dag"
-        assert not _has_with_dag_context(tree), f"{dag_file.name} must not use `with DAG(...)`"
+    assert _has_dag_decorator(tree), f"{dag_file.name} must define at least one @dag"
+    assert not _has_with_dag_context(tree), f"{dag_file.name} must not use `with DAG(...)`"
+    assert not _has_sys_path_insert(tree), f"{dag_file.name} must not call sys.path.insert"
+
+    top_imports = _top_level_import_roots(tree)
+    assert top_imports & DISALLOWED_TOP_LEVEL_IMPORTS == set(), (
+        f"{dag_file.name} imports disallowed runtime/network libs at top level"
+    )
+    assert not _has_top_level_io_calls(tree), (
+        f"{dag_file.name} must not execute DB/network calls at module top level"
+    )
+
+
+@pytest.mark.parametrize("dag_file", _dag_files(DAGS_CLASSIC_DIR), ids=lambda p: p.name)
+def test_dags_classic_ast_contract(dag_file: Path) -> None:
+    source = dag_file.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(dag_file))
+    assert _has_with_dag_context(tree), f"{dag_file.name} must use `with DAG(...)`"
+    assert not _has_dag_decorator(tree), f"{dag_file.name} must not define any @dag"
     assert not _has_sys_path_insert(tree), f"{dag_file.name} must not call sys.path.insert"
 
     top_imports = _top_level_import_roots(tree)
@@ -159,22 +185,38 @@ def test_airflow_dagbag_parses_all_dags_cleanly(monkeypatch: pytest.MonkeyPatch)
         assert downstream_id in upstream_task.downstream_task_ids
 
     # Aula comparison DAGs are teaching material: manual/backfill only, never auto-scheduled.
-    for comparison_dag_id in (
-        "cnpj_pipeline_classic",
-        "exemplo_basico_classic",
-        "exemplo_basico_taskflow",
-    ):
-        comparison_dag = bag.dags[comparison_dag_id]
-        assert comparison_dag.is_paused_upon_creation is True
-        assert getattr(comparison_dag, "schedule", None) is None
-        assert comparison_dag.catchup is False
+    taskflow_comparison_dag = bag.dags["exemplo_basico_taskflow"]
+    assert taskflow_comparison_dag.is_paused_upon_creation is True
+    assert getattr(taskflow_comparison_dag, "schedule", None) is None
+    assert taskflow_comparison_dag.catchup is False
+    assert set(taskflow_comparison_dag.task_ids) == COMPARISON_EXAMPLE_TASK_IDS
+
+
+def test_airflow_dagbag_parses_classic_dags_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AIRFLOW__CORE__LOAD_EXAMPLES", "False")
+
+    bag = DagBag(dag_folder=str(DAGS_CLASSIC_DIR))
+    assert bag.import_errors == {}
+    assert set(bag.dags.keys()) == EXPECTED_CLASSIC_DAG_IDS
+
+    for classic_dag_id in sorted(EXPECTED_CLASSIC_DAG_IDS):
+        classic_dag = bag.dags[classic_dag_id]
+        assert classic_dag.is_paused_upon_creation is True
+        assert getattr(classic_dag, "schedule", None) is None
+        assert classic_dag.catchup is False
 
     # The classic mirror must expose the very same tasks and linear chain as `cnpj_pipeline`.
+    expected_order = [
+        "resolve_sources",
+        "load_raw_archives",
+        "build_silver",
+        "build_gold",
+        "build_mart",
+    ]
     classic_pipeline_dag = bag.dags["cnpj_pipeline_classic"]
     assert set(classic_pipeline_dag.task_ids) == set(expected_order)
     for upstream_id, downstream_id in zip(expected_order, expected_order[1:], strict=False):
         upstream_task = classic_pipeline_dag.get_task(upstream_id)
         assert downstream_id in upstream_task.downstream_task_ids
 
-    for example_dag_id in ("exemplo_basico_classic", "exemplo_basico_taskflow"):
-        assert set(bag.dags[example_dag_id].task_ids) == COMPARISON_EXAMPLE_TASK_IDS
+    assert set(bag.dags["exemplo_basico_classic"].task_ids) == COMPARISON_EXAMPLE_TASK_IDS
