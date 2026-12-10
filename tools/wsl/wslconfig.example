@@ -1,0 +1,31 @@
+# Configuração do WSL2 recomendada para rodar o lab k3d do cnpj-intel.
+#
+# Copie este arquivo para %UserProfile%\.wslconfig no Windows
+# (ex.: C:\Users\<seu-usuario>\.wslconfig) ou deixe o script copiar:
+#
+#   bash tools/wsl/04-configure-shell.sh --write-wslconfig
+#
+# Depois de editar, reinicie o WSL no PowerShell (isso encerra TODAS as distros):
+#
+#   wsl --shutdown
+#
+# e reabra o terminal Ubuntu. Confira a memória com:
+#
+#   docker info --format '{{.MemTotal}}'
+#   free -h
+
+[wsl2]
+
+# Memória total disponível para o WSL2 (o daemon Docker precisa de >= 6 GiB
+# para a stack completa: k3d + Airflow + PostgreSQL).
+memory=8GB
+
+# vCPUs. Deixe no máximo metade dos núcleos físicos do host.
+processors=4
+
+# Swap em disco para picos de build de imagem.
+swap=2GB
+
+# Opcional: limite do disco virtual da distro (padrão: 1TB dinâmico).
+# [experimental]
+# diskSize=64GB

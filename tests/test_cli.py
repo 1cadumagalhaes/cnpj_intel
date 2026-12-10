@@ -1,4 +1,4 @@
-"""Typer CLI tests for cnpj-intel and cnpj-lab (Aula 4)."""
+"""Typer CLI tests for cnpj-intel and cnpj-lab."""
 
 from __future__ import annotations
 

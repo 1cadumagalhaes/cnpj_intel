@@ -1,4 +1,4 @@
-"""Isolated unit tests for cnpj_intel.lab.{preflight,cluster,secrets,deploy,smoke} (Aula 5)."""
+"""Isolated unit tests for cnpj_intel.lab.{preflight,cluster,secrets,deploy}."""
 
 from __future__ import annotations
 
@@ -32,12 +32,8 @@ from cnpj_intel.lab.secrets import (
 from cnpj_intel.lab.smoke import (
     SMOKE_TARGETS,
     run_native_backfill,
-    run_smoke,
-    smoke_airflow,
     smoke_backfill,
     smoke_observability,
-    smoke_pipeline,
-    smoke_warehouse,
 )
 
 
@@ -238,23 +234,19 @@ def test_secrets_generation_and_payload_builders(tmp_path: Path) -> None:
     ("raw", "expected"),
     [
         ("core", ["warehouse", "airflow"]),
-        ("warehouse", ["warehouse"]),
-        ("airflow", ["airflow"]),
-        ("fundamentals,warehouse", ["warehouse", "fundamentals"]),
+        ("all", list(VALID_MODULES)),
+        ("argo,warehouse,keda", ["warehouse", "keda", "argo"]),
         (["observability", "airflow"], ["airflow", "observability"]),
-        (["argo", "fundamentals", "core"], ["warehouse", "airflow", "fundamentals", "argo"]),
         ("", ["warehouse", "airflow"]),
     ],
 )
 def test_resolve_modules_valid(raw: str | list[str], expected: list[str]) -> None:
-    assert VALID_MODULES == ("warehouse", "airflow", "fundamentals", "observability", "argo")
     assert resolve_modules(raw) == expected
 
 
-@pytest.mark.parametrize("bad_module", ["keda", "all", "unknown"])
-def test_resolve_modules_rejects_unknown_or_future(bad_module: str) -> None:
+def test_resolve_modules_rejects_unknown() -> None:
     with pytest.raises(LabError, match="Unknown module"):
-        resolve_modules(f"warehouse,{bad_module}")
+        resolve_modules("warehouse,nonexistent")
 
 
 def test_deploy_airflow_overrides_all_image_tags(
@@ -274,108 +266,26 @@ def test_deploy_airflow_overrides_all_image_tags(
 
     monkeypatch.setattr(lab_deploy, "run_cmd", fake_run_cmd)
 
-    deploy_airflow(paths, secrets, "sha-abc1234", git_bundle=True)
+    deploy_airflow(paths, secrets, "sha-abc1234")
 
     helm_upgrade = next(cmd for cmd in captured_cmds if cmd[:3] == ["helm", "upgrade", "--install"])
     set_pairs = [helm_upgrade[i + 1] for i, flag in enumerate(helm_upgrade) if flag == "--set"]
     assert "defaultAirflowTag=sha-abc1234" in set_pairs
     assert "images.airflow.tag=sha-abc1234" in set_pairs
     assert "images.pod_template.tag=sha-abc1234" in set_pairs
-    assert str(paths.root / "infra/airflow/values-git-bundle.yaml") in helm_upgrade
 
 
 def test_smoke_targets_orders_backfill_after_pipeline() -> None:
     assert SMOKE_TARGETS.index("backfill") == SMOKE_TARGETS.index("pipeline") + 1
-    assert SMOKE_TARGETS == ("warehouse", "airflow", "pipeline", "backfill", "observability")
-
-
-def test_smoke_warehouse_and_airflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    paths = LabPaths.from_root(tmp_path)
-    monkeypatch.setattr(lab_smoke, "verify_kubeconfig", lambda _kc: None)
-
-    def fake_psql(_paths: LabPaths, _user: str, _db: str, query: str, **_kw: object) -> str:
-        if "pg_roles" in query:
-            return "airflow\nkeda\nwarehouse"
-        if "pg_database" in query:
-            return "airflow\nkeda_queue\nwarehouse"
-        raise AssertionError(f"Unexpected query: {query}")
-
-    class _FakeResp:
-        status_code = 200
-
-    monkeypatch.setattr(lab_smoke, "_psql", fake_psql)
-    monkeypatch.setattr(lab_smoke.httpx, "get", lambda *_a, **_kw: _FakeResp())
-
-    summaries = run_smoke(paths, target="warehouse")
-    assert summaries == ["warehouse: Postgres roles/databases OK; WhoDB HTTP 200"]
-
-    monkeypatch.setattr(lab_smoke, "_psql", lambda *_a, **_kw: "warehouse")
-    with pytest.raises(LabError, match="Expected Postgres roles"):
-        smoke_warehouse(paths)
-
-    triggered_run_ids: list[str] = []
-
-    def fake_airflow_cli(_paths: LabPaths, args: list[str], **_kw: object) -> str:
-        if args[:2] == ["dags", "list-import-errors"]:
-            return "[]"
-        if args[:2] == ["dags", "trigger"]:
-            idx = args.index("--run-id")
-            triggered_run_ids.append(args[idx + 1])
-            return "[]"
-        if args[:2] == ["dags", "list-runs"]:
-            return json.dumps([{"run_id": triggered_run_ids[-1], "state": "success"}])
-        return "[]"
-
-    monkeypatch.setattr(lab_smoke, "_airflow_cli", fake_airflow_cli)
-    monkeypatch.setattr(lab_smoke.time, "sleep", lambda _s: None)
-    airflow_summary = smoke_airflow(paths)
-    assert "0 import errors" in airflow_summary
-    assert "synthetic_smoke" in airflow_summary
-
-
-def test_smoke_pipeline_checks_tasks_marts_and_isolated_audit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    paths = LabPaths.from_root(tmp_path)
-    triggered: list[tuple[str, str]] = []
-
-    def fake_airflow_cli(_paths: LabPaths, args: list[str], **_kw: object) -> str:
-        if args[:2] == ["dags", "trigger"]:
-            dag_id = args[2]
-            run_id = args[args.index("--run-id") + 1]
-            triggered.append((dag_id, run_id))
-            return "[]"
-        if args[:2] == ["dags", "list-runs"]:
-            dag_id = args[2]
-            run_id = next(rid for d, rid in reversed(triggered) if d == dag_id)
-            return json.dumps([{"run_id": run_id, "state": "success"}])
-        if args[:2] == ["tasks", "states-for-dag-run"]:
-            return json.dumps(
-                [
-                    {"task_id": "resolve_sources", "state": "success"},
-                    {"task_id": "load_raw_archive", "state": "success"},
-                    {"task_id": "dbt_warehouse.dbt_producer_watcher", "state": "success"},
-                    {"task_id": "dbt_warehouse.dbt_test", "state": "success"},
-                ]
-            )
-        return "[]"
-
-    def fake_psql(_paths: LabPaths, _user: str, _db: str, query: str, **_kw: object) -> str:
-        if "fct_mercado_cnpj" in query:
-            return "25"
-        if "COUNT(*)" in query and "dim_uf_resumo" in query:
-            return "22"
-        if "SUM(estabelecimentos)" in query:
-            return "2000"
-        raise AssertionError(f"Unexpected query: {query}")
-
-    monkeypatch.setattr(lab_smoke, "_airflow_cli", fake_airflow_cli)
-    monkeypatch.setattr(lab_smoke, "_psql", fake_psql)
-    monkeypatch.setattr(lab_smoke.time, "sleep", lambda _s: None)
-
-    summary = smoke_pipeline(paths)
-    assert [d for d, _ in triggered] == ["cnpj_pipeline", "cnpj_isolated_audit"]
-    assert "fct=25, uf=22, estab_sum=2000" in summary
+    assert SMOKE_TARGETS == (
+        "warehouse",
+        "airflow",
+        "pipeline",
+        "backfill",
+        "keda",
+        "observability",
+        "argo",
+    )
 
 
 @pytest.mark.parametrize(

@@ -1,0 +1,44 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: argo-smoke-
+  labels:
+    app.kubernetes.io/name: argo-smoke
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+    app.kubernetes.io/managed-by: argo-workflows
+spec:
+  serviceAccountName: cnpj-workflow-executor
+  entrypoint: local-proof
+  activeDeadlineSeconds: 60
+  ttlStrategy:
+    secondsAfterCompletion: 300
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  templates:
+    - name: local-proof
+      container:
+        image: busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+        command: [sh, -c]
+        args: ["printf 'argo-workflows-local-proof: ok\\n'"]
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          seccompProfile:
+            type: RuntimeDefault
+          capabilities:
+            drop: [ALL]
+        resources:
+          requests:
+            cpu: 10m
+            memory: 16Mi
+          limits:
+            cpu: 100m
+            memory: 32Mi

@@ -1,0 +1,491 @@
+# Guia Prático do Curso — CNPJ Intel
+
+> **Curso:** Engenharia de Dados: Orquestração em Escala com Kubernetes  
+> **Escopo:** Guia passo a passo unificado para **Linux** e **Windows (WSL2 + Docker Desktop)** cobrindo todas as 6 aulas.  
+> **Regra de isolamento:** Todos os comandos de cluster usam o kubeconfig isolado em `.local/k3d/kubeconfig` (contexto `k3d-cnpj-intel`) — o seu `~/.kube/config` global nunca é alterado.
+
+---
+
+## Mapa Rápido de Acesso Local
+
+Quando o laboratório estiver no ar (`uv run cnpj-lab up --modules all` ou módulos específicos), o `ServiceLB` do `k3d` expõe os serviços diretamente em `127.0.0.1` (sem `kubectl port-forward` manual):
+
+| Serviço | URL / Endpoint | Credenciais / Observações |
+|---|---|---|
+| **Airflow 3 UI / API** | `http://127.0.0.1:18080` | Usuário `admin`; senha em `.local/secrets/airflow-admin-password` |
+| **WhoDB (SQL UI)** | `http://127.0.0.1:18081` | Perfis pré-carregados: `warehouse`, `airflow`, `keda_queue` |
+| **Grafana** | `http://127.0.0.1:13000/d/cnpj-demo` | Usuário `admin`; senha em `.local/secrets/grafana-admin-password`. Também `/d/airflow-health` e `/d/kubernetes-health` |
+| **Prometheus** | `http://127.0.0.1:19090` | Métricas StatsD, `kube-state-metrics` e kubelet; regras de alerta de CNPJ, Airflow e Kubernetes |
+| **Registry OCI local** | `127.0.0.1:5111` | Espelho interno dentro do `k3s`: `k3d-cnpj-registry.localhost:5000` |
+| **PostgreSQL interno** | `postgres.data.svc.cluster.local:5432` | Bancos isolados: `airflow`, `warehouse`, `keda_queue` |
+
+Você pode listar URLs, pods, consumo e caminhos das senhas a qualquer momento com:
+
+```bash
+uv run cnpj-lab status
+# Para imprimir também os valores das senhas locais:
+uv run cnpj-lab status --show-passwords
+```
+
+---
+
+## Setup Paralelo: Linux e Windows (WSL2 + Docker Desktop)
+
+Toda a automação local do projeto passa pela CLI Python **`cnpj-lab`** (via `uv`), garantindo comportamento idêntico entre Linux e Windows/WSL2.
+
+### Pré-requisitos
+
+| Ferramenta | Versão / Observação | Obrigatória |
+|---|---|---|
+| **`uv`** | Gerenciador Python (`requires-python >=3.13,<3.14`) | Sim |
+| **Docker** | Docker Engine (Linux) ou Docker Desktop com backend **WSL2** (Windows) | Sim |
+| **`k3d`** | **`v5.9.0`** | Sim |
+| **`kubectl`** | Cliente Kubernetes compatível com `v1.37` | Sim |
+| **`helm`** | Helm v3/v4 | Sim |
+| **`git`** | Git CLI | Sim |
+| **`kubeconform`** | Validação estrita de manifestos Kubernetes (`v0.6.7` no CI) | Opcional |
+| **`dbt` (dbt Fusion)** | **`2.0.18`** (GA) em `~/.local/bin/dbt` (usado localmente em `dbt parse`; exige `DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true`) | Opcional |
+
+### Passo 1 — Configurar o sistema operacional e instalar binários
+
+#### Opção A: Linux nativo
+
+1. Instale `uv`, Docker Engine (com seu usuário no grupo `docker`), `kubectl` e `helm`.
+2. Instale o **`k3d` v5.9.0** pelo script oficial:
+   ```bash
+   curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.9.0 bash
+   ```
+3. (Opcional) Instale o **dbt Fusion `2.0.18`** (GA) em `~/.local/bin/dbt`:
+   ```bash
+   curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh | bash -s -- --update --version 2.0.18
+   export PATH="$HOME/.local/bin:$PATH"
+   export DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true
+   dbt --version   # imprime "dbt 2.0.18"
+   ```
+4. Ajuste os limites de `inotify` caso o `preflight` aponte `max_user_instances <= 128` (comum ao rodar múltiplos pods no `k3s`):
+   ```bash
+   sudo sysctl -w fs.inotify.max_user_instances=512 fs.inotify.max_user_watches=524288
+   ```
+5. Clone o repositório e entre na pasta:
+   ```bash
+   git clone https://github.com/1cadumagalhaes/cnpj_intel.git
+   cd cnpj_intel
+   ```
+
+#### Opção B: Windows (WSL2 + Docker Desktop)
+
+> **Atalho:** os passos abaixo estão empacotados em scripts idempotentes em [`tools/wsl/`](tools/wsl/README.md). Depois de instalar o Windows/WSL2 e o Docker Desktop, rode dentro do terminal Ubuntu: `bash tools/wsl/install-all.sh` (use `--check-only` antes, para auditar sem alterar nada).
+
+1. **Docker Desktop:** Ative o backend **WSL 2 based engine** e habilite a integração com a sua distribuição Ubuntu/Linux em *Settings → Resources → WSL Integration*.
+2. **Alocação de memória no `%UserProfile%\.wslconfig`:** Crie ou edite o arquivo no Windows (`C:\Users\<seu-usuario>\.wslconfig`) para garantir pelo menos 6 GiB disponíveis para o daemon Docker (o recomendado para rodar toda a stack é 8 GB):
+   ```ini
+   [wsl2]
+   memory=8GB
+   processors=4
+   ```
+   Depois de editar, reinicie o WSL no PowerShell com `wsl --shutdown` e abra o terminal WSL2 novamente.
+3. **Clone no filesystem `ext4` nativo do WSL2 (OBRIGATÓRIO):**
+   - Clone sempre dentro do Linux no WSL2, por exemplo em `~/work/cnpj_intel`.
+   - **NUNCA** clone em `/mnt/c/...`: o driver DrvFs/9p do Windows quebra permissões `chmod 600` (exigidas por `.local/k3d/kubeconfig` e `.local/secrets/*`) e degrada drasticamente o I/O do Docker e do PostgreSQL.
+   - O arquivo `.gitattributes` do repositório já garante `eol=lf` para Python, YAML, SQL, Markdown e `Dockerfile`.
+4. **Binários Linux dentro do WSL2 (evite `.exe` do Windows no `$PATH`):**
+   - Se você instalou ferramentas no Windows (ex.: `winget install k3d-io.k3d` ou `scoop install k3d`), garanta que dentro do terminal WSL2 os comandos `docker`, `kubectl`, `helm` e `k3d` resolvam para **binários Linux** em `/usr/local/bin` ou `~/.local/bin` antes do `$PATH` herdado do Windows.
+   - O comando `cnpj-lab preflight` bloqueia explicitamente qualquer executável terminado em `.exe` via interop do WSL.
+   - Dentro do WSL2, instale os binários Linux (`uv`, `kubectl`, `helm`, `k3d v5.9.0` e opcionalmente `dbt Fusion 2.0.18`):
+     ```bash
+     curl -LsSf https://astral.sh/uv/install.sh | sh
+     curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.9.0 bash
+     curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh | bash -s -- --update --version 2.0.18
+     ```
+5. **Ajuste de `inotify` no WSL2** (se necessário):
+   ```bash
+   sudo sysctl -w fs.inotify.max_user_instances=512 fs.inotify.max_user_watches=524288
+   ```
+
+### Passo 2 — Sincronizar dependências e validar o ambiente
+
+Da raiz do repositório (tanto no Linux quanto dentro do terminal WSL2):
+
+```bash
+uv sync --locked --all-groups
+uv run cnpj-lab preflight
+```
+
+O `preflight` valida filesystem nativo (sem `/mnt/`), binários (`docker`, `k3d`, `kubectl`, `helm`, `git`, mais opcionais `kubeconform` e `dbt`), alcance e memória do daemon Docker, arquitetura (`amd64`/`arm64`), `inotify` e disponibilidade das portas locais (`18080`, `18081`, `13000`, `19090`, `5111`).
+
+Resultado real verificado:
+
+```text
+Summary: 17 ok, 0 warn, 0 fail
+```
+
+Se desejar saída estruturada para scripts ou diagnóstico rápido, use `uv run cnpj-lab preflight --json`.
+
+---
+
+## Aula 1 — Do script monolítico à orquestração em containers
+
+Nesta aula você sai da execução Python local de ingestão para uma imagem OCI reprodutível publicada em registry local e executada no cluster `k3d`.
+
+### 1.1 Ingestão local streaming com `cnpj-intel`
+
+O pacote `src/cnpj_intel/` implementa duas origens: `demo` (100% offline/determinística) e `receita` (download streaming WebDAV da Receita Federal via `httpx`).
+
+1. **Gerar os 9 ZIPs determinísticos de demonstração** (formato oficial `latin-1` separado por `;`, com **2.000 estabelecimentos** e **1.002 registros de empresas**):
+   ```bash
+   uv run cnpj-intel seed-demo --month 2026-11
+   ```
+   Os arquivos são gravados em `.local/cnpj-data/demo/raw/2026-11`: `Cnaes.zip`, `Municipios.zip`, `Naturezas.zip`, `Empresas0.zip`, `Empresas1.zip`, `Estabelecimentos0.zip` a `Estabelecimentos3.zip`.
+
+2. **Descobrir os arquivos disponíveis para a competência:**
+   ```bash
+   uv run cnpj-intel discover --month 2026-11 --mode demo
+   ```
+
+3. **Entender a ingestão segura (`src/cnpj_intel/ingest.py`):**
+   - Valida que cada ZIP possui exatamente um membro seguro (sem path traversal) e verifica tamanho e **CRC-32** em streaming (`_CrcVerifiedStream`), sem extrair arquivos gigantes em disco.
+   - Faz **projeção estrita sem PII** (`RAW_TABLE_COLUMNS` em `src/cnpj_intel/db.py`), descartando razão social, nome fantasia, endereço, telefone, fax e e-mail antes mesmo de gravar no banco.
+   - Em caso de linha malformada, `CsvParseError` omite o conteúdo da linha para não vazar dados nos logs.
+   - Carrega via `COPY ... FROM STDIN` em `TEMP TABLE ... ON COMMIT DROP` dentro de transação atômica com `DELETE`/`INSERT` idempotente por `(compet_month, source_file)`.
+
+   Se quiser testar a CLI `load` diretamente contra um PostgreSQL acessível (por exemplo com `WAREHOUSE_DATABASE_URL` ou `--dsn`), use:
+   ```bash
+   uv run cnpj-intel load --month 2026-11 --mode demo --offline
+   uv run cnpj-intel status --month 2026-11
+   ```
+
+### 1.2 Empacotamento multi-stage (`Dockerfile`) e Registry OCI local
+
+O `Dockerfile` combina três estágios para gerar uma imagem enxuta e determinística:
+- **Estágio `uv-bin`:** copia o binário `uv` de `ghcr.io/astral-sh/uv:0.13.0`.
+- **Estágio `dbt-fusion-builder`:** instala o **`dbt Fusion 2.0.18`** sobre `python:3.13-slim`.
+- **Imagem final:** parte de `apache/airflow:slim-3.4.0-python3.13`, instala as dependências travadas via `uv export --frozen --no-dev` + `apache-airflow[statsd]==3.4.0`, instala o pacote local `cnpj_intel`, copia o projeto `dbt/` e já pré-compila o `manifest.json` com `DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true dbt parse --project-dir /opt/airflow/dbt --profiles-dir /opt/airflow/dbt`.
+
+Para subir o cluster `k3d`, criar o registry OCI local (`127.0.0.1:5111` no host / `k3d-cnpj-registry.localhost:5000` dentro do k3s), buildar/enviar a imagem e implantar o núcleo (`warehouse` + `airflow`), execute:
+
+```bash
+uv run cnpj-lab up --modules core
+```
+
+> **Dica:** Sempre que alterar código Python em `src/` ou modelos em `dbt/` e quiser apenas reconstruir e publicar a imagem sem recriar tudo do zero, rode `uv run cnpj-lab build-image`.
+
+---
+
+## Aula 2 — Fundamentos de Kubernetes para Engenharia de Dados
+
+Nesta aula você explora a anatomia do cluster, governança de namespaces, comportamento de memória (`OOMKilled`), cargas batch e banco stateful unificado.
+
+### 2.1 Cluster `k3d-cnpj-intel` e kubeconfig isolado
+
+O template `infra/k3d/cluster.yaml` cria o cluster `k3d-cnpj-intel` com:
+- **Imagem:** `rancher/k3s:v1.37.3-k3s1` (`1 server` + `1 agent`, `--disable=traefik`).
+- **Portas mapeadas no `loadbalancer`:** `18080`, `18081`, `13000`, `19090` (plus registry em `5111`).
+- **Volumes nos nós:** `./dags` montado em `/var/lib/cnpj-dags` e `.local/git-origin` montado em `/var/lib/cnpj-git`.
+- **Kubeconfig isolado:** salvo com permissão `0600` em `.local/k3d/kubeconfig`.
+
+Para facilitar os comandos `kubectl` nesta aula, você pode passar `--kubeconfig .local/k3d/kubeconfig` ou exportar na sessão atual do terminal:
+
+```bash
+export KUBECONFIG="$PWD/.local/k3d/kubeconfig"
+kubectl get nodes -o wide
+```
+
+### 2.2 Segurança, cotas e workloads em `cnpj-intel`
+
+Suba os módulos principais junto com os manifestos didáticos da Aula 2 (`infra/fundamentals/namespace.yaml`):
+
+```bash
+uv run cnpj-lab up --modules core,fundamentals
+```
+
+O manifesto `infra/fundamentals/namespace.yaml` cria no namespace `cnpj-intel`:
+- **`PodSecurity` `restricted`:** `pod-security.kubernetes.io/enforce: restricted` (todos os pods rodam sem root, sem escalonamento de privilégio, com `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]` e `seccompProfile: RuntimeDefault`).
+- **`ResourceQuota` (`cnpj-intel-budget`):** limita o namespace a `requests.cpu: "2"`, `requests.memory: 2Gi`, `limits.cpu: "4"`, `limits.memory: 4Gi`, `pods: "20"`, `persistentvolumeclaims: "2"`, `services: "8"`, `count/jobs.batch: "8"`, `count/cronjobs.batch: "4"`.
+- **`LimitRange` (`cnpj-intel-defaults`):** define padrões por container (`defaultRequest: 25m/32Mi`, `default: 250m/128Mi`, `min: 10m/16Mi`, `max: 1/512Mi`).
+- **`ConfigMap` (`cnpj-intel-runtime`) e `Secret` (`fundamentals-secret`):** o Secret é gerado localmente em `.local/secrets/fundamentals-token` e aplicado via `stdin` declarativo, sem expor o valor em argumentos de CLI.
+- **Pods e Jobs para comparação ao vivo:**
+  - `fundamentals-normal` (`Running`): `busybox:1.37.0` com `requests: 10m/16Mi` e `limits: 50m/32Mi`.
+  - `fundamentals-oom` (`OOMKilled`): `python:3.13-alpine` tentando alocar `96 MiB` (`bytearray(96*1024*1024)`) com `limits.memory: 48Mi`.
+  - `fundamentals-job` (`Completed`): `Job` com `backoffLimit: 0`, `activeDeadlineSeconds: 60` e `ttlSecondsAfterFinished: 300` (além de `fundamentals-cronjob` agendado a cada 15 minutos).
+
+Inspecione tudo com `kubectl`:
+
+```bash
+kubectl -n cnpj-intel get pods,jobs,cronjobs,configmaps,secrets,resourcequota,limitrange
+kubectl -n cnpj-intel describe pod fundamentals-oom
+kubectl -n cnpj-intel logs job/fundamentals-job
+kubectl top nodes
+kubectl top pods -A
+```
+
+### 2.3 PostgreSQL Unificado e WhoDB (`data` namespace)
+
+Em vez de subir um banco separado para cada ferramenta, os manifestos `infra/warehouse/namespace.yaml`, `infra/warehouse/postgres.yaml` e `infra/warehouse/whodb.yaml` mantêm um **PostgreSQL `17.6-alpine` único** (`postgres.data.svc.cluster.local:5432`) protegido por `PodSecurity restricted`, `PVC local-path 2Gi` (`postgres-data`) e estratégia `Recreate`.
+
+O `ConfigMap` `postgres-init` cria de forma idempotente **3 roles e bancos isolados**:
+1. **`airflow`:** metastore do Apache Airflow.
+2. **`warehouse`:** camadas `raw`, `staging`, `intermediate`, `marts` e `dbt_test__audit`.
+3. **`keda_queue`:** tabela `validation_jobs` consumida na Aula 6 pelo KEDA.
+
+Para explorar tabelas e rodar SQL pelo navegador sem instalar cliente local:
+- Acesse o **WhoDB `0.142.0`** em `http://127.0.0.1:18081`.
+- Os perfis **`warehouse`**, **`airflow`** e **`keda_queue`** já aparecem pré-carregados via Secret `whodb-profiles` (`WHODB_POSTGRES`).
+
+Para validar o módulo `warehouse` via CLI:
+
+```bash
+uv run cnpj-lab smoke --target warehouse
+```
+
+---
+
+## Aula 3 — Airflow 3 no Kubernetes e DAG Bundles
+
+Nesta aula você analisa o deploy do Apache Airflow `3.4.0` (`slim`) com Helm Chart `1.22.0` e experimenta a transição de `LocalDagBundle` para `GitDagBundle`.
+
+### 3.1 Arquitetura do Helm Chart `1.22.0` (`infra/airflow/values.yaml`)
+
+Principais configurações aplicadas por `cnpj-lab`:
+- **Executor:** `KubernetesExecutor` (`allowPodLaunching: true`, `allowJobLaunching: false`), criando um pod efêmero por task a partir do `pod_template_file.yaml` usando nossa imagem customizada (`k3d-cnpj-registry.localhost:5111/cnpj-intel-airflow`).
+- **Metastore externo:** `postgresql.enabled: false` e `data.metadataSecretName: airflow-metadata` conectando ao PostgreSQL unificado do namespace `data`.
+- **Autenticação (`SimpleAuthManager`):** o Secret `airflow-admin-auth` é montado em `/opt/airflow/secrets-ro` e copiado na inicialização do `api-server` para um `emptyDir` gravável em `/opt/airflow/secrets/simple-auth-passwords.json` (`chmod 600`), respeitando `readOnlyRootFilesystem` / `PodSecurity`.
+- **Perfis de recursos (`src/cnpj_intel/k8s.py`):**
+  - `LIGHT`: `requests 100m/256Mi`, `limits 500m/512Mi`
+  - `MEDIUM`: `requests 250m/512Mi`, `limits 1/1Gi`
+  - `HEAVY`: `requests 500m/1Gi`, `limits 2/2Gi`
+
+Para testar a saúde da API, zero erros de importação e um pod real do `KubernetesExecutor` via `synthetic_smoke`:
+
+```bash
+uv run cnpj-lab smoke --target airflow
+```
+
+Acesse a UI em `http://127.0.0.1:18080` com usuário `admin` e a senha de `.local/secrets/airflow-admin-password`.
+
+### 3.2 DAG Bundles: `LocalDagBundle` vs `GitDagBundle`
+
+No Airflow 3, o `dag-processor` substitui sidecars legados de `git-sync` por **DAG Bundles** configurados em `dagProcessor.dagBundleConfigList`, armazenados em `dag_bundle_storage_path: /opt/airflow/dag_bundles` (montado em `emptyDir` limitado a `1Gi` em `values.yaml`):
+
+1. **Modo padrão (`LocalDagBundle`):** definido em `infra/airflow/values.yaml` (`airflow.dag_processing.bundles.local.LocalDagBundle`), lendo `/opt/airflow/dags` diretamente do `hostPath` `/var/lib/cnpj-dags`. Ideal para iterar rápido nas DAGs durante o desenvolvimento.
+2. **Modo versionado (`GitDagBundle`):** definido no overlay `infra/airflow/values-git-bundle.yaml` (`airflow.providers.git.bundles.git.GitDagBundle`), apontando para o repositório bare local `file:///var/lib/cnpj-git/repo.git` na branch `main` (`subdir: dags`, `refresh_interval: 30` e `view_url_template` com link direto para o commit no GitHub).
+
+Ative o `GitDagBundle` sem precisar reconstruir a imagem Docker:
+
+```bash
+uv run cnpj-lab up --modules airflow --git-bundle --skip-build
+```
+
+Sempre que fizer um commit local em `main` e quiser publicar a nova versão das DAGs para o `GitDagBundle`:
+
+```bash
+uv run cnpj-lab sync-dags
+```
+
+Em seguida, dispare a DAG `git_bundle_smoke` pela UI do Airflow (`http://127.0.0.1:18080`) ou via `kubectl exec` no scheduler para comprovar que o código da DAG vem do bundle Git versionado enquanto o pacote `cnpj_intel` é importado da imagem OCI instalada no container.
+
+> **Regra de ouro (separe topologia de runtime):** **DAG Bundles versionam exclusivamente `dags/`** (a topologia e os parâmetros do fluxo). Já a biblioteca Python **`cnpj_intel`** e o projeto **`dbt/`** permanecem **imutáveis dentro da imagem OCI** (`cnpj-intel-airflow`), garantindo reprodutibilidade entre parser, scheduler e workers.
+
+---
+
+## Aula 4 — Pipeline CNPJ em Escala, dbt Fusion + Cosmos Watcher e Backfill Nativo
+
+Todas as **5 DAGs** do repositório (`dags/*.py`) usam 100% decorators do **Task SDK do Airflow 3** (`@dag`, `@task`, `@task.kubernetes`, `Asset`, `Param`):
+
+| DAG (`dag_id`) | Arquivo | Papel no curso |
+|---|---|---|
+| `synthetic_smoke` | `dags/synthetic_smoke.py` | Validação determinística do `KubernetesExecutor` |
+| `git_bundle_smoke` | `dags/git_bundle_smoke.py` | Prova do `GitDagBundle` + import de `cnpj_intel` da imagem |
+| `cnpj_pipeline` | `dags/cnpj_pipeline.py` | Ingestão paralela + dbt Fusion (Cosmos Watcher) + `Asset` + Backfill |
+| `cnpj_mart_metrics` | `dags/cnpj_mart_metrics.py` | Agendada por `Asset`; emite gauges UDP para StatsD |
+| `cnpj_isolated_audit` | `dags/cnpj_isolated_audit.py` | `@task.kubernetes` em container `python:3.13-slim` isolado |
+
+### 4.1 Dynamic Task Mapping, resiliência e isolamento
+
+Na DAG `cnpj_pipeline`:
+1. `resolve_sources` (`LIGHT`) descobre os 9 arquivos da competência alvo.
+2. `load_raw_archive.expand(source=sources)` usa **Dynamic Task Mapping** para ingerir os ZIPs em paralelo em pods `MEDIUM`, limitando a concorrência com `max_active_tis_per_dag=2` (ajustável via `CNPJ_MAX_ACTIVE_INGEST`) para proteger o PostgreSQL e o cluster local.
+3. Todas as tasks herdam `retries=2`, `retry_delay=20s`, `retry_exponential_backoff=True`, `execution_timeout=30m` e `on_failure_callback=log_dag_failure` (registra apenas `dag_id`, `run_id`, `task_id` e `exception_type`, nunca PII ou segredos).
+4. Já `cnpj_isolated_audit` demonstra o `@task.kubernetes` rodando diretamente na imagem oficial `python:3.13-slim` fora da imagem do Airflow, provando isolamento completo de dependências por tarefa.
+
+### 4.2 dbt Fusion `2.0.18` + Astronomer Cosmos (`ExecutionMode.WATCHER`)
+
+Em vez de disparar um pod pesado por modelo dbt, `cnpj_pipeline` configura `DbtTaskGroup` com `ExecutionMode.WATCHER` e `InvocationMode.SUBPROCESS`:
+- **1 pod produtor `MEDIUM`** executa `dbt build --log-format json` usando o binário Rust `/usr/local/bin/dbt` (`dbt 2.0.18`, com `DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true` para o adapter `postgres`) e o `manifest.json` pré-compilado (`LoadMode.DBT_MANIFEST`).
+- **Sensores deferrable `LIGHT`** (roteados via `dbt_executor_config(execution_config)` para o Triggerer) representam individualmente cada um dos **9 modelos** (`5 staging` → `2 intermediate` → `2 marts`) + testes (`TestBehavior.AFTER_ALL`), mantendo observabilidade granular na UI do Airflow sem explodir o uso de RAM.
+- Os **42 testes** do projeto incluem testes de schema (`not_null`, `unique`, `accepted_values`) e 3 testes singulares, como `dbt/tests/assert_mart_reconciles_with_staging.sql` (garante que o total de estabelecimentos em `marts.fct_mercado_cnpj` reconcilia 100% com `staging.stg_estabelecimentos` por `compet_month`), com `+store_failures: true` gravando eventuais violações no schema `dbt_test__audit`.
+
+Execute o pipeline completo para a competência `2026-11` (incluindo o disparo automático de `cnpj_mart_metrics` via `Asset` e a execução de `cnpj_isolated_audit`):
+
+```bash
+uv run cnpj-lab smoke --target pipeline
+```
+
+### 4.3 Backfill Nativo do Airflow 3 e consulta SQL no WhoDB
+
+A DAG `cnpj_pipeline` é configurada para backfill nativo seguro:
+- `schedule="@monthly"`
+- `catchup=False`
+- `max_active_runs=1` (evita corrida de DDL entre meses simultâneos no dbt)
+- `rerun_with_latest_version=False` (preserva a versão histórica do bundle quando solicitado)
+
+1. **Simule primeiro com `--dry-run`:**
+   ```bash
+   uv run cnpj-lab backfill \
+     --from-date 2026-09-01 \
+     --to-date 2026-10-01 \
+     --no-run-on-latest-version \
+     --dry-run
+   ```
+
+2. **Execute o backfill real** (e valide a reconciliação dos meses `2026-09`, `2026-10` e `2026-11`):
+   ```bash
+   uv run cnpj-lab backfill \
+     --from-date 2026-09-01 \
+     --to-date 2026-10-01 \
+     --no-run-on-latest-version
+
+   # Ou execute o smoke completo de backfill (reconcilia 2026-09, 2026-10 e 2026-11 = 6.000 estabelecimentos):
+   uv run cnpj-lab smoke --target backfill
+   ```
+   *(Se quiser testar também `2026-12` e totalizar 4 competências no warehouse, rode `uv run cnpj-lab backfill --from-date 2026-12-01 --to-date 2026-12-01`.)*
+
+3. **Confira os resultados ao vivo no WhoDB** (`http://127.0.0.1:18081`, perfil `warehouse`):
+   ```sql
+   SELECT compet_month, COUNT(*) AS grupos, SUM(estabelecimentos) AS estabs
+   FROM marts.fct_mercado_cnpj
+   GROUP BY 1 ORDER BY 1;
+   ```
+   Com as 4 competências (`2026-09` a `2026-12`) processadas, a consulta retorna `2000` estabelecimentos em cada mês, somando **`8000` estabelecimentos** particionados sem sobrescrever competências anteriores.
+
+---
+
+## Aula 5 — Assets, CI/CD e GitOps
+
+### 5.1 Agendamento orientado a dados com Airflow 3 `Asset`
+
+Em `dags/cnpj_pipeline.py`, a task final `publish_mart_asset` valida os números do mês no PostgreSQL e declara `outlets=[CNPJ_MART_ASSET]`, onde:
+
+```python
+Asset("postgres://postgres.data.svc.cluster.local:5432/warehouse/marts/fct_mercado_cnpj")
+```
+
+Em `dags/cnpj_mart_metrics.py`, a DAG `cnpj_mart_metrics` define `schedule=[CNPJ_MART_ASSET]`. Assim, sempre que o mart é atualizado com sucesso, o Airflow agenda automaticamente o cálculo e envio das métricas sem depender de cron ou acoplamento rígido.
+
+### 5.2 Pipeline de CI em `.github/workflows/ci.yml`
+
+O repositório executa três jobs automáticos a cada `push` ou `pull_request` em `main`:
+1. **`python-and-dbt`:**
+   - Roda `uv sync --locked --all-groups` e `make check` (`ruff check .`, `ruff format --check .`, `uv run --locked ty check`, `uv run pytest -q` com **`100 passed`**, e `uv lock --check`).
+   - Instala `dbt Fusion 2.0.18` (`dbt --version` imprime `dbt 2.0.18`) e executa `dbt parse --project-dir dbt --profiles-dir dbt` com `DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true`.
+2. **`k8s-manifests`:**
+   - Renderiza com `helm template` e valida com `kubeconform -strict`:
+     - `apache-airflow/airflow` (`1.22.0`) com `infra/airflow/values.yaml` e com o overlay `infra/airflow/values-git-bundle.yaml`;
+     - `kedacore/keda` (`2.17.2`) com `infra/keda/values.yaml`;
+     - `grafana/grafana` (`8.11.3`) com `infra/observability/grafana-values.yaml`.
+   - Valida com `kubeconform -strict` todos os manifestos raw (`infra/warehouse/*.yaml`, `infra/fundamentals/namespace.yaml`, `infra/keda/workloads.yaml`, `infra/observability/prometheus.yaml`, `infra/observability/kube-state-metrics.yaml`, `infra/observability/dashboards.yaml`, `infra/argo/demo/namespace.yaml`, `infra/argo/executor-rbac.yaml`).
+3. **`docker-build`:** valida o build da imagem OCI a partir do `Dockerfile`.
+
+Para rodar a mesma verificação Python localmente antes de abrir PR:
+
+```bash
+make check
+```
+
+### 5.3 GitOps com Argo CD `v3.6.4` e Argo Workflows `v4.1.7`
+
+Para implantar o módulo Argo (`argocd` + `argo` com RBAC dedicado `cnpj-workflow-executor` em `infra/argo/executor-rbac.yaml`):
+
+```bash
+uv run cnpj-lab up --modules argo
+```
+
+Valide a saúde da API do Argo CD e execute o workflow `infra/argo/workflow-smoke.yaml` (que imprime `argo-workflows-local-proof: ok` sob `PodSecurity restricted`):
+
+```bash
+uv run cnpj-lab smoke --target argo
+```
+
+---
+
+## Aula 6 — KEDA e Observabilidade
+
+Se ainda não tiver subido os módulos desta aula, implante-os agora (ou use `--modules all` para garantir a stack inteira):
+
+```bash
+uv run cnpj-lab up --modules keda,observability
+```
+
+### 6.1 Autoscaling orientado a eventos com KEDA `2.17.2`
+
+O arquivo `infra/keda/workloads.yaml` no namespace `cnpj-intel` define:
+- **`Deployment` `keda-signal-worker`:** começa com `replicas: 0` e consome jobs da tabela `keda_queue.validation_jobs` usando `FOR UPDATE SKIP LOCKED` para evitar corrida entre réplicas.
+- **`TriggerAuthentication` `keda-signal-db-auth`:** lê a senha do Secret `keda-queue-db`.
+- **`ScaledObject` `keda-signal-worker`:** consulta `SELECT COUNT(*) FROM validation_jobs WHERE state IN ('queued', 'running')` a cada `5s` (`pollingInterval: 5`, `cooldownPeriod: 10`, `minReplicaCount: 0`, `maxReplicaCount: 2`).
+
+Teste o ciclo completo **`0 → 2 → 0` pods** (o smoke insere 2 jobs, verifica o processamento paralelo por 2 pods distintos e aguarda o scale-in de volta a `0`):
+
+```bash
+uv run cnpj-lab smoke --target keda
+```
+
+## Observabilidade
+
+A observabilidade fecha o ciclo entre dados no warehouse e métricas/alertas em tempo real:
+
+1. **Coleta (`cnpj_mart_metrics` → StatsD):** Ao finalizar `cnpj_pipeline`, o `Asset` dispara `cnpj_mart_metrics`, que consulta `marts.fct_mercado_cnpj` e `intermediate.int_estabelecimentos_enriquecidos` e envia três gauges via UDP para `airflow-statsd.airflow.svc:9125`:
+   - `cnpj_pipeline_mart_estabelecimentos`
+   - `cnpj_pipeline_mart_empresas_distintas`
+   - `cnpj_pipeline_mart_conflitos`
+2. **Armazenamento e Alertas (Prometheus `v2.55.1`):** Definido em `infra/observability/prometheus.yaml` (`http://127.0.0.1:19090`), faz scrape em três fontes — `airflow-statsd.airflow.svc:9102` (job `airflow-statsd`), `kube-state-metrics.monitoring.svc:8080` (job `kube-state-metrics`) e o kubelet via proxy do API server em `/api/v1/nodes/<node>/proxy/metrics/resource` (job `kubernetes-kubelet-resource`) — e avalia as regras de alerta nos grupos `cnpj-demo` e `cnpj-platform` (todas com `runbook_url` e `dashboard_url`):
+   - `CnpjMartEstabelecimentosAtivos` (`cnpj_pipeline_mart_estabelecimentos > 0` por `1m`, severidade `info`)
+   - `CnpjDemoVolumeAcimaDoLimiar` (`cnpj_pipeline_mart_estabelecimentos > 300` por `1m`, severidade `warning` — limiar didático do exercício)
+   - `AirflowStatsdTargetDown` (`up{job="airflow-statsd"} == 0` por `1m`, severidade `critical`)
+   - `AirflowDagImportErrors` (`airflow_dag_processing_import_errors > 0` por `1m`, severidade `critical`) — pega a DAG travada por erro de import antes de você abrir a UI
+   - `KubernetesContainerOomKilled` (container com `kube_pod_container_status_terminated_reason{reason="OOMKilled"} == 1` ou `..._last_terminated_reason{reason="OOMKilled"} == 1` por `1m`, severidade `warning`) — o pod que estourou o limite de memória em vez de simplesmente desaparecer
+3. **Visualização (Grafana `11.6.0`):** Implantado via Helm chart `8.11.3` (`infra/observability/grafana-values.yaml`) com datasource Prometheus (`uid=prometheus`) e três dashboards provisionados por `infra/observability/dashboards.yaml` (login `admin`, senha em `.local/secrets/grafana-admin-password`):
+   - **CNPJ Mart** (`/d/cnpj-demo`): Estabelecimentos, Empresas distintas e Conflitos. No conjunto `demo` os três painéis exibem **`2 K`**, **`1 K`** e **`2`**.
+   - **Airflow — Saúde & Execução** (`/d/airflow-health`): DAGs carregadas, erros de import, tempo de parse, tasks concluídas, asset updates, heartbeats, latência do scheduler, slots do `KubernetesExecutor`, pools e throughput — a saúde do orquestrador sem abrir a UI do Airflow.
+   - **Kubernetes — Saúde do Cluster** (`/d/kubernetes-health`): nodes `Ready`, pods `Running`/`Pending`/`Failed`, containers `OOMKilled`, CPU e RAM por node e por namespace, top 10 pods por memória e restarts — tudo vindo de `kube-state-metrics` e do kubelet.
+
+Valide as três métricas de saúde no Prometheus, o datasource, os **três dashboards** (`cnpj-demo`, `airflow-health`, `kubernetes-health`) e o disparo de alerta (gravando registro em `.local/alerts/alertas.log`):
+
+```bash
+uv run cnpj-lab smoke --target observability
+```
+
+Para executar **todos** os smokes da stack de uma vez (`warehouse`, `airflow`, `pipeline`, `backfill`, `keda`, `observability`, `argo`):
+
+```bash
+uv run cnpj-lab smoke --target all
+```
+
+### 6.2 Consumo de Recursos Medido e Limpeza
+
+Consumo medido em execução completa da stack no cluster `k3d-cnpj-intel`:
+
+| Alvo | CPU | Memória |
+|---|---|---|
+| Nó `k3d-cnpj-intel-server-0` | `437m` | `3046Mi` |
+| Nó `k3d-cnpj-intel-agent-0` | `119m` | `1377Mi` |
+| **Total do cluster** | **`556m`** | **`4423Mi`** |
+| Pod `postgres` (`data`) | — | `72Mi` |
+| Pod `whodb` (`data`) | — | `102Mi` |
+
+Ao concluir o laboratório, remova o cluster `k3d-cnpj-intel`, o registry local e os arquivos temporários em `.local/k3d` e `.local/secrets`:
+
+```bash
+uv run cnpj-lab down
+```
+
+---
+
+## Evidências Visuais (Capturas de Tela)
+
+As 6 capturas de tela validadas no ambiente estão disponíveis em `EVIDENCE/screenshots/`:
+
+- [airflow-dags.png](EVIDENCE/screenshots/airflow-dags.png) — Lista de DAGs no Airflow 3 (`3.4.0`).
+- [airflow-cnpj-graph.png](EVIDENCE/screenshots/airflow-cnpj-graph.png) — Grafo da `cnpj_pipeline` com Dynamic Task Mapping e `DbtTaskGroup` (`ExecutionMode.WATCHER`).
+- [airflow-backfills.png](EVIDENCE/screenshots/airflow-backfills.png) — Tela nativa de Backfills do Airflow 3.
+- [airflow-assets.png](EVIDENCE/screenshots/airflow-assets.png) — Grafo de `Asset` conectando `cnpj_pipeline` → `cnpj_mart_metrics`.
+- [whodb-mart-select.png](EVIDENCE/screenshots/whodb-mart-select.png) — Consulta SQL ao vivo no WhoDB (`marts.fct_mercado_cnpj`, 4 meses = `8000` estabelecimentos).
+- [grafana-dashboard.png](EVIDENCE/screenshots/grafana-dashboard.png) — Dashboard `cnpj-demo` no Grafana (`2 K` / `1 K` / `2`).

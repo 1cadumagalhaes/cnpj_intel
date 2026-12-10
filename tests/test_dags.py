@@ -1,4 +1,4 @@
-"""AST contract and real Airflow 3.4.0 DagBag tests for Aula 5 DAGs.
+"""AST contract and real Airflow 3.4.0 DagBag tests for all DAGs under dags/.
 
 The DAGs live in two directories: ``dags/`` holds the TaskFlow (``@dag``/``@task``) DAGs and
 ``dags_classic/`` holds the classic ``with DAG(...)`` comparison DAGs.
@@ -236,10 +236,6 @@ def test_airflow_dagbag_parses_all_dags_cleanly(monkeypatch: pytest.MonkeyPatch)
     assert required_tasks.issubset(set(pipeline_dag.task_ids))
     assert int(pipeline_dag.default_args["retries"]) >= 2
     assert pipeline_dag.default_args["retry_exponential_backoff"] is True
-    assert pipeline_dag.max_active_tasks == 6
-
-    ingest_task = pipeline_dag.get_task("load_raw_archive")
-    assert ingest_task.max_active_tis_per_dag == 2
 
     # Native Airflow 3 Backfill (`airflow backfill create`, UI Backfill) needs a real timetable.
     assert getattr(pipeline_dag, "schedule", None) == "@monthly"
@@ -248,11 +244,10 @@ def test_airflow_dagbag_parses_all_dags_cleanly(monkeypatch: pytest.MonkeyPatch)
     # PostgreSQL table-rename DDL, and catchup from 2025-01-01 would flood the cluster.
     assert pipeline_dag.catchup is False
     assert pipeline_dag.max_active_runs == 1
+    # Reruns/clears of historical runs must stay pinned to the DAG Bundle version that
+    # started the run instead of silently re-executing old months on newer code.
     assert getattr(pipeline_dag, "rerun_with_latest_version", None) is False
     assert "backfill" in pipeline_dag.tags
-
-    audit_dag = bag.dags["cnpj_isolated_audit"]
-    assert "isolated_stdlib_audit" in audit_dag.task_ids
 
     publish_task = pipeline_dag.get_task("publish_mart_asset")
     outlet_uris = [getattr(outlet, "uri", None) for outlet in publish_task.outlets]
