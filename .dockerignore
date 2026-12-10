@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!README.md
+!src/**
+!dbt/**
+dbt/target
+dbt/logs
+dbt/dbt_packages
+**/__pycache__
+**/*.pyc

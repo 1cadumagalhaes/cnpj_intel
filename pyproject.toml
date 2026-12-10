@@ -4,6 +4,10 @@ version = "0.1.0"
 description = "Pipeline local da Receita Federal para CNPJ"
 requires-python = ">=3.13,<3.14"
 dependencies = [
+    "apache-airflow-providers-cncf-kubernetes>=10.25",
+    "apache-airflow-providers-git>=1.0",
+    "apache-airflow-providers-postgres>=6.4",
+    "astronomer-cosmos>=1.16",
     "httpx>=0.28",
     "psycopg[binary]>=3.2",
     "pyyaml>=6.0",
@@ -16,7 +20,7 @@ cnpj-lab = "cnpj_intel.lab.cli:app"
 
 [dependency-groups]
 dev = [
-    "apache-airflow==3.4.0",
+    "apache-airflow[cncf-kubernetes,git,postgres,standard]==3.4.0",
     "pytest>=8",
     "pytest-cov>=6",
     "ruff>=0.14",
