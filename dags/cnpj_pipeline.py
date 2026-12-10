@@ -1,12 +1,13 @@
-"""Main CNPJ pipeline DAG: PostgreSQL ingestion + dbt Fusion via Cosmos on Kubernetes."""
+"""Main CNPJ pipeline DAG: dynamic PostgreSQL ingestion + dbt Fusion via Cosmos Watcher."""
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from airflow.sdk import Param, dag, get_current_context, task
 from cosmos import (
@@ -23,6 +24,8 @@ from cosmos import (
 from cosmos.profiles import PostgresUserPasswordProfileMapping
 
 from cnpj_intel.k8s import LIGHT, MEDIUM, dbt_executor_config
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_dbt_dir() -> Path:
@@ -51,73 +54,101 @@ DBT_EXECUTABLE = _resolve_dbt_executable()
 os.environ.setdefault("DBT_ALLOW_EXPERIMENTAL_ADAPTERS", "true")
 
 
+def log_dag_failure(context: Any) -> None:
+    """Log safe failure metadata (identifiers and exception class only, never PII or secrets)."""
+    ti = context.get("task_instance")
+    dag_run = context.get("dag_run")
+    exc = context.get("exception")
+    logger.error(
+        "DAG failure dag_id=%s run_id=%s task_id=%s exception_type=%s",
+        getattr(dag_run, "dag_id", context.get("dag", "")),
+        getattr(dag_run, "run_id", ""),
+        getattr(ti, "task_id", ""),
+        type(exc).__name__ if exc is not None else "Unknown",
+    )
+
+
+def _resolve_month(context: Any) -> str:
+    from cnpj_intel.sources import validate_month
+
+    raw_month = str(context["params"].get("month") or "").strip()
+    if raw_month:
+        return validate_month(raw_month)
+    interval_start = context.get("data_interval_start") or context["logical_date"]
+    return validate_month(interval_start.strftime("%Y-%m"))
+
+
 @dag(
     dag_id="cnpj_pipeline",
     description=(
         "Ingest Receita CNPJ archives into PostgreSQL and build dbt Fusion marts via Cosmos."
     ),
     start_date=datetime(2025, 1, 1, tzinfo=UTC),
-    schedule=None,
+    schedule="@monthly",
     catchup=False,
     max_active_runs=1,
+    max_active_tasks=6,
+    rerun_with_latest_version=False,
+    dagrun_timeout=timedelta(hours=2),
     default_args={
-        "retries": 1,
-        "retry_delay": timedelta(seconds=30),
+        "retries": 2,
+        "retry_delay": timedelta(seconds=20),
+        "retry_exponential_backoff": True,
+        "execution_timeout": timedelta(minutes=30),
     },
+    on_failure_callback=log_dag_failure,
     params={
-        "month": Param("2026-11", type="string"),
+        "month": Param("", type="string"),
         "mode": Param("demo", enum=["demo", "receita"]),
     },
-    tags=["cnpj", "dbt-fusion", "cosmos", "kubernetes"],
+    tags=["cnpj", "dbt-fusion", "cosmos", "kubernetes", "backfill"],
 )
 def cnpj_pipeline() -> None:
     @task(executor_config=LIGHT)
-    def resolve_sources() -> dict[str, Any]:
-        from cnpj_intel.sources import ArchiveMode, discover_archives, validate_month
+    def resolve_sources() -> list[dict[str, str]]:
+        from cnpj_intel.sources import ArchiveMode, discover_archives
 
         context = get_current_context()
-        month = validate_month(str(context["params"]["month"]).strip())
+        month = _resolve_month(context)
         mode_raw = str(context["params"]["mode"])
         if mode_raw not in ("demo", "receita"):
             raise ValueError(f"Unsupported archive mode: {mode_raw!r}")
         mode: ArchiveMode = mode_raw  # type: ignore[assignment]
         data_root = Path(os.getenv("CNPJ_DATA_ROOT", "/tmp/cnpj-data")) / mode  # noqa: S108
-        archives = discover_archives(data_root, month, mode=mode)
-        return {
-            "month": month,
-            "mode": mode,
-            "archives": archives,
-        }
+        names = discover_archives(data_root, month, mode=mode)
+        return [{"name": name, "month": month, "mode": mode} for name in names]
 
-    @task(executor_config=MEDIUM)
-    def load_raw_archive(source_plan: dict[str, Any]) -> dict[str, Any]:
+    @task(
+        executor_config=MEDIUM,
+        max_active_tis_per_dag=int(os.getenv("CNPJ_MAX_ACTIVE_INGEST", "2")),
+    )
+    def load_raw_archive(source: dict[str, str]) -> dict[str, int | float | str]:
         from cnpj_intel.db import build_warehouse_dsn
         from cnpj_intel.ingest import load_archive
         from cnpj_intel.sources import ArchiveMode
 
-        month = str(source_plan["month"])
-        mode_raw = str(source_plan["mode"])
+        mode_raw = source["mode"]
         if mode_raw not in ("demo", "receita"):
             raise ValueError(f"Unsupported archive mode: {mode_raw!r}")
         mode: ArchiveMode = mode_raw  # type: ignore[assignment]
         data_root = Path(os.getenv("CNPJ_DATA_ROOT", "/tmp/cnpj-data")) / mode  # noqa: S108
-        dsn = build_warehouse_dsn()
-
-        results = [
-            load_archive(dsn, data_root, month, name, mode=mode) for name in source_plan["archives"]
-        ]
-        return {
-            "month": month,
-            "mode": mode,
-            "files_loaded": len(results),
-            "total_rows": sum(int(item["rows"]) for item in results),
-        }
+        return load_archive(
+            build_warehouse_dsn(),
+            data_root,
+            source["month"],
+            source["name"],
+            mode=mode,
+        )
 
     has_manifest = DBT_MANIFEST_PATH.exists()
     execution_config = ExecutionConfig(
-        execution_mode=ExecutionMode.LOCAL,
+        execution_mode=ExecutionMode.WATCHER,
         invocation_mode=InvocationMode.SUBPROCESS,
         dbt_executable_path=DBT_EXECUTABLE,
+        setup_operator_args={
+            "executor_config": MEDIUM,
+            "execution_timeout": timedelta(minutes=30),
+        },
     )
     dbt_warehouse = DbtTaskGroup(
         group_id="dbt_warehouse",
@@ -149,7 +180,7 @@ def cnpj_pipeline() -> None:
     )
 
     sources = resolve_sources()
-    loaded = load_raw_archive(cast(dict[str, Any], sources))
+    loaded = load_raw_archive.expand(source=sources)
     loaded >> dbt_warehouse
 
 
