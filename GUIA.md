@@ -73,6 +73,8 @@ Toda a automação local do projeto passa pela CLI Python **`cnpj-lab`** (via `u
 
 #### Opção B: Windows (WSL2 + Docker Desktop)
 
+> **Atalho:** os passos abaixo estão empacotados em scripts idempotentes em [`tools/wsl/`](tools/wsl/README.md). Depois de instalar o Windows/WSL2 e o Docker Desktop, rode dentro do terminal Ubuntu: `bash tools/wsl/install-all.sh` (use `--check-only` antes, para auditar sem alterar nada).
+
 1. **Docker Desktop:** Ative o backend **WSL 2 based engine** e habilite a integração com a sua distribuição Ubuntu/Linux em *Settings → Resources → WSL Integration*.
 2. **Alocação de memória no `%UserProfile%\.wslconfig`:** Crie ou edite o arquivo no Windows (`C:\Users\<seu-usuario>\.wslconfig`) para garantir pelo menos 6 GiB disponíveis para o daemon Docker (o recomendado para rodar toda a stack é 8 GB):
    ```ini
