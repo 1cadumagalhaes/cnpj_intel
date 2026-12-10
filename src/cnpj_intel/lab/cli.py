@@ -1,8 +1,8 @@
-"""Typer CLI entrypoint for cnpj-lab (Aula 3)."""
+"""Typer CLI entrypoint for cnpj-lab (Aula 4)."""
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 
@@ -29,7 +29,7 @@ from cnpj_intel.lab.preflight import (
     run_preflight,
 )
 from cnpj_intel.lab.secrets import SECRET_GENERATORS
-from cnpj_intel.lab.smoke import SmokeTarget, run_smoke
+from cnpj_intel.lab.smoke import SmokeTarget, run_native_backfill, run_smoke
 
 app = typer.Typer(
     name="cnpj-lab",
@@ -142,8 +142,11 @@ def sync_dags() -> None:
 def smoke(
     target: Annotated[
         SmokeTarget,
-        typer.Option("--target", help="Alvo do smoke: warehouse ou airflow."),
-    ] = "airflow",
+        typer.Option(
+            "--target",
+            help="Alvo do smoke: warehouse, airflow, pipeline ou backfill.",
+        ),
+    ] = "pipeline",
 ) -> None:
     """Executar verificações funcionais ponta a ponta no cluster local."""
     paths = LabPaths.from_root()
@@ -153,6 +156,75 @@ def smoke(
         _fail(exc)
     for line in summaries:
         typer.echo(f"[PASS] {line}")
+
+
+@app.command("backfill")
+def backfill(
+    dag_id: Annotated[
+        str,
+        typer.Option("--dag-id", help="DAG alvo do backfill nativo no Airflow 3."),
+    ] = "cnpj_pipeline",
+    from_date: Annotated[
+        str,
+        typer.Option("--from-date", help="Data inicial inclusiva (YYYY-MM-DD)."),
+    ] = "2026-09-01",
+    to_date: Annotated[
+        str,
+        typer.Option("--to-date", help="Data final inclusiva (YYYY-MM-DD)."),
+    ] = "2026-10-01",
+    reprocess_behavior: Annotated[
+        Literal["none", "failed", "completed"],
+        typer.Option(
+            "--reprocess-behavior",
+            help="Comportamento para runs existentes: none, failed ou completed.",
+        ),
+    ] = "none",
+    max_active_runs: Annotated[
+        int,
+        typer.Option("--max-active-runs", min=1, help="Máximo de DAG runs ativos simultâneos."),
+    ] = 1,
+    mode: Annotated[
+        Literal["demo", "receita"],
+        typer.Option("--mode", help="Modo passado em --dag-run-conf: demo ou receita."),
+    ] = "demo",
+    run_on_latest_version: Annotated[
+        bool | None,
+        typer.Option(
+            "--run-on-latest-version/--no-run-on-latest-version",
+            help=(
+                "Usar a versão mais recente do DAG Bundle (--run-on-latest-version) "
+                "ou manter a versão histórica (--no-run-on-latest-version)."
+            ),
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run/--no-dry-run", help="Simular backfill sem criar runs."),
+    ] = False,
+    wait: Annotated[
+        bool,
+        typer.Option("--wait/--no-wait", help="Aguardar conclusão dos runs criados."),
+    ] = True,
+) -> None:
+    """Disparar backfill nativo do Airflow 3 via `airflow backfill create`."""
+    paths = LabPaths.from_root()
+    try:
+        verify_kubeconfig(paths.kubeconfig)
+        summary = run_native_backfill(
+            paths,
+            dag_id=dag_id,
+            from_date=from_date,
+            to_date=to_date,
+            reprocess_behavior=reprocess_behavior,
+            max_active_runs=max_active_runs,
+            mode=mode,
+            run_on_latest_version=run_on_latest_version,
+            dry_run=dry_run,
+            wait=wait,
+        )
+    except LabError as exc:
+        _fail(exc)
+    typer.echo(summary)
 
 
 @app.command("status")

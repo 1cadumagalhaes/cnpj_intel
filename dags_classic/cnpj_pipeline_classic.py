@@ -1,11 +1,12 @@
 """Classic-format mirror of ``cnpj_pipeline``: ``with DAG(...)`` + ``PythonOperator``.
 
-Same ingestion plus dbt Fusion/Cosmos flow as ``cnpj_pipeline.py``, written without
-``@dag``/``@task`` so the aula can compare both authoring styles side by side.
+Same dynamic ingestion plus dbt Fusion/Cosmos Watcher flow as ``cnpj_pipeline.py``, written
+without ``@dag``/``@task`` so the aula can compare both authoring styles side by side.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 from datetime import UTC, datetime, timedelta
@@ -29,6 +30,8 @@ from cosmos import (
 from cosmos.profiles import PostgresUserPasswordProfileMapping
 
 from cnpj_intel.k8s import LIGHT, MEDIUM, dbt_executor_config
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_dbt_dir() -> Path:
@@ -57,48 +60,59 @@ DBT_EXECUTABLE = _resolve_dbt_executable()
 os.environ.setdefault("DBT_ALLOW_EXPERIMENTAL_ADAPTERS", "true")
 
 
-def _resolve_sources(**context: Any) -> dict[str, Any]:
-    from cnpj_intel.sources import ArchiveMode, discover_archives, validate_month
+def log_dag_failure(context: Any) -> None:
+    """Log safe failure metadata (identifiers and exception class only, never PII or secrets)."""
+    ti = context.get("task_instance")
+    dag_run = context.get("dag_run")
+    exc = context.get("exception")
+    logger.error(
+        "DAG failure dag_id=%s run_id=%s task_id=%s exception_type=%s",
+        getattr(dag_run, "dag_id", context.get("dag", "")),
+        getattr(dag_run, "run_id", ""),
+        getattr(ti, "task_id", ""),
+        type(exc).__name__ if exc is not None else "Unknown",
+    )
 
-    month = validate_month(str(context["params"]["month"]).strip())
+
+def _resolve_month(context: Any) -> str:
+    from cnpj_intel.sources import validate_month
+
+    raw_month = str(context["params"].get("month") or "").strip()
+    if raw_month:
+        return validate_month(raw_month)
+    interval_start = context.get("data_interval_start") or context["logical_date"]
+    return validate_month(interval_start.strftime("%Y-%m"))
+
+
+def _resolve_sources(**context: Any) -> list[dict[str, str]]:
+    from cnpj_intel.sources import ArchiveMode, discover_archives
+
+    month = _resolve_month(context)
     mode_raw = str(context["params"]["mode"])
     if mode_raw not in ("demo", "receita"):
         raise ValueError(f"Unsupported archive mode: {mode_raw!r}")
     mode: ArchiveMode = mode_raw  # type: ignore[assignment]
     data_root = Path(os.getenv("CNPJ_DATA_ROOT", "/tmp/cnpj-data")) / mode  # noqa: S108
-    archives = discover_archives(data_root, month, mode=mode)
-    return {
-        "month": month,
-        "mode": mode,
-        "archives": archives,
-    }
+    names = discover_archives(data_root, month, mode=mode)
+    return [{"name": name, "month": month, "mode": mode} for name in names]
 
 
-def _load_raw_archive(**context: Any) -> dict[str, Any]:
+def _load_raw_archive(name: str, month: str, mode: str) -> dict[str, int | float | str]:
     from cnpj_intel.db import build_warehouse_dsn
     from cnpj_intel.ingest import load_archive
     from cnpj_intel.sources import ArchiveMode
 
-    source_plan = context["ti"].xcom_pull(task_ids="resolve_sources")
-    if not isinstance(source_plan, dict):
-        raise ValueError(f"Plano de fontes inesperado recebido via XCom: {source_plan!r}")
-    month = str(source_plan["month"])
-    mode_raw = str(source_plan["mode"])
-    if mode_raw not in ("demo", "receita"):
-        raise ValueError(f"Unsupported archive mode: {mode_raw!r}")
-    mode: ArchiveMode = mode_raw  # type: ignore[assignment]
-    data_root = Path(os.getenv("CNPJ_DATA_ROOT", "/tmp/cnpj-data")) / mode  # noqa: S108
-    dsn = build_warehouse_dsn()
-
-    results = [
-        load_archive(dsn, data_root, month, name, mode=mode) for name in source_plan["archives"]
-    ]
-    return {
-        "month": month,
-        "mode": mode,
-        "files_loaded": len(results),
-        "total_rows": sum(int(item["rows"]) for item in results),
-    }
+    if mode not in ("demo", "receita"):
+        raise ValueError(f"Unsupported archive mode: {mode!r}")
+    archive_mode: ArchiveMode = mode  # type: ignore[assignment]
+    data_root = Path(os.getenv("CNPJ_DATA_ROOT", "/tmp/cnpj-data")) / archive_mode  # noqa: S108
+    return load_archive(
+        build_warehouse_dsn(),
+        data_root,
+        month,
+        name,
+        mode=archive_mode,
+    )
 
 
 with DAG(
@@ -112,14 +126,20 @@ with DAG(
     catchup=False,
     is_paused_upon_creation=True,
     max_active_runs=1,
+    max_active_tasks=6,
+    rerun_with_latest_version=False,
+    dagrun_timeout=timedelta(hours=2),
     default_args={
-        "retries": 1,
-        "retry_delay": timedelta(seconds=30),
+        "retries": 2,
+        "retry_delay": timedelta(seconds=20),
+        "retry_exponential_backoff": True,
+        "execution_timeout": timedelta(minutes=30),
     },
+    on_failure_callback=log_dag_failure,
     params=cast(
         ParamsDict,
         {
-            "month": Param("2026-11", type="string"),
+            "month": Param("", type="string"),
             "mode": Param("demo", enum=["demo", "receita"]),
         },
     ),
@@ -131,17 +151,22 @@ with DAG(
         executor_config=LIGHT,
     )
 
-    load_raw_archive = PythonOperator(
+    load_raw_archive = PythonOperator.partial(
         task_id="load_raw_archive",
         python_callable=_load_raw_archive,
         executor_config=MEDIUM,
-    )
+        max_active_tis_per_dag=int(os.getenv("CNPJ_MAX_ACTIVE_INGEST", "2")),
+    ).expand(op_kwargs=resolve_sources.output)
 
     has_manifest = DBT_MANIFEST_PATH.exists()
     execution_config = ExecutionConfig(
-        execution_mode=ExecutionMode.LOCAL,
+        execution_mode=ExecutionMode.WATCHER,
         invocation_mode=InvocationMode.SUBPROCESS,
         dbt_executable_path=DBT_EXECUTABLE,
+        setup_operator_args={
+            "executor_config": MEDIUM,
+            "execution_timeout": timedelta(minutes=30),
+        },
     )
     dbt_warehouse = DbtTaskGroup(
         group_id="dbt_warehouse",

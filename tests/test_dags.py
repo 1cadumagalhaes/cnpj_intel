@@ -1,4 +1,4 @@
-"""AST contract and real Airflow 3.4.0 DagBag tests for Aula 3 DAGs.
+"""AST contract and real Airflow 3.4.0 DagBag tests for Aula 4 DAGs.
 
 The DAGs live in two directories: ``dags/`` holds the TaskFlow (``@dag``/``@task``) DAGs and
 ``dags_classic/`` holds the classic ``with DAG(...)`` comparison DAGs.
@@ -7,11 +7,15 @@ The DAGs live in two directories: ``dags/`` holds the TaskFlow (``@dag``/``@task
 from __future__ import annotations
 
 import ast
+import importlib.util
+from datetime import UTC, datetime
 from pathlib import Path
+from types import ModuleType
 
 import cosmos.settings
 import pytest
 from airflow.dag_processing.dagbag import DagBag
+from airflow.sdk.definitions.timetables.trigger import CronTriggerTimetable
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DAGS_DIR = REPO_ROOT / "dags"
@@ -19,12 +23,14 @@ EXPECTED_DAG_FILES = {
     "synthetic_smoke.py",
     "git_bundle_smoke.py",
     "cnpj_pipeline.py",
+    "cnpj_isolated_audit.py",
     "exemplo_basico_taskflow.py",
 }
 EXPECTED_DAG_IDS = {
     "synthetic_smoke",
     "git_bundle_smoke",
     "cnpj_pipeline",
+    "cnpj_isolated_audit",
     "exemplo_basico_taskflow",
 }
 # DAGs written in the classic `with DAG(...)` style used for the aula comparison, as opposed to
@@ -167,6 +173,36 @@ def test_dags_classic_ast_contract(dag_file: Path) -> None:
     )
 
 
+def _load_pipeline_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    monkeypatch.setenv("AIRFLOW__CORE__LOAD_EXAMPLES", "False")
+    monkeypatch.setenv("AIRFLOW__COSMOS__ENABLE_CACHE_DBT_LS", "false")
+    monkeypatch.setattr(cosmos.settings, "enable_cache_dbt_ls", False)
+    spec = importlib.util.spec_from_file_location(
+        "dags_cnpj_pipeline_under_test", DAGS_DIR / "cnpj_pipeline.py"
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("params_month", "expected"),
+    [("", "2026-09"), ("2026-11", "2026-11")],
+    ids=["blank-month-falls-back-to-interval", "explicit-month-wins"],
+)
+def test_resolve_month_derives_backfill_month(
+    params_month: str, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_pipeline_module(monkeypatch)
+    context = {
+        "params": {"month": params_month},
+        "data_interval_start": datetime(2026, 9, 1, tzinfo=UTC),
+    }
+    assert module._resolve_month(context) == expected
+
+
 def test_airflow_dagbag_parses_all_dags_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AIRFLOW__CORE__LOAD_EXAMPLES", "False")
     monkeypatch.setenv("AIRFLOW__COSMOS__ENABLE_CACHE_DBT_LS", "false")
@@ -185,17 +221,32 @@ def test_airflow_dagbag_parses_all_dags_cleanly(monkeypatch: pytest.MonkeyPatch)
         assert utcoffset.total_seconds() == 0
 
     pipeline_dag = bag.dags["cnpj_pipeline"]
-    assert getattr(pipeline_dag, "schedule", None) is None
-    assert pipeline_dag.max_active_runs == 1
     required_tasks = {
         "resolve_sources",
         "load_raw_archive",
-        "dbt_warehouse.stg_cnaes_run",
-        "dbt_warehouse.fct_mercado_cnpj_run",
-        "dbt_warehouse.dim_uf_resumo_run",
+        "dbt_warehouse.dbt_producer_watcher",
         "dbt_warehouse.dbt_test",
     }
     assert required_tasks.issubset(set(pipeline_dag.task_ids))
+    assert int(pipeline_dag.default_args["retries"]) >= 2
+    assert pipeline_dag.default_args["retry_exponential_backoff"] is True
+    assert pipeline_dag.max_active_tasks == 6
+
+    ingest_task = pipeline_dag.get_task("load_raw_archive")
+    assert ingest_task.max_active_tis_per_dag == 2
+
+    # Native Airflow 3 Backfill (`airflow backfill create`, UI Backfill) needs a real timetable.
+    assert getattr(pipeline_dag, "schedule", None) == "@monthly"
+    assert isinstance(pipeline_dag.timetable, CronTriggerTimetable)
+    # Backfill must never fan out into concurrent runs: parallel `dbt build` runs collide on
+    # PostgreSQL table-rename DDL, and catchup from 2025-01-01 would flood the cluster.
+    assert pipeline_dag.catchup is False
+    assert pipeline_dag.max_active_runs == 1
+    assert getattr(pipeline_dag, "rerun_with_latest_version", None) is False
+    assert "backfill" in pipeline_dag.tags
+
+    audit_dag = bag.dags["cnpj_isolated_audit"]
+    assert "isolated_stdlib_audit" in audit_dag.task_ids
 
     # Aula comparison DAGs are teaching material: manual/backfill only, never auto-scheduled.
     taskflow_comparison_dag = bag.dags["exemplo_basico_taskflow"]
@@ -224,12 +275,12 @@ def test_airflow_dagbag_parses_classic_dags_cleanly(monkeypatch: pytest.MonkeyPa
     required_tasks = {
         "resolve_sources",
         "load_raw_archive",
-        "dbt_warehouse.stg_cnaes_run",
-        "dbt_warehouse.fct_mercado_cnpj_run",
-        "dbt_warehouse.dim_uf_resumo_run",
+        "dbt_warehouse.dbt_producer_watcher",
         "dbt_warehouse.dbt_test",
     }
     classic_pipeline_dag = bag.dags["cnpj_pipeline_classic"]
     assert required_tasks.issubset(set(classic_pipeline_dag.task_ids))
+    classic_ingest_task = classic_pipeline_dag.get_task("load_raw_archive")
+    assert classic_ingest_task.max_active_tis_per_dag == 2
 
     assert set(bag.dags["exemplo_basico_classic"].task_ids) == COMPARISON_EXAMPLE_TASK_IDS

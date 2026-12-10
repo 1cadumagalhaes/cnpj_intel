@@ -1,7 +1,8 @@
-"""Deterministic smoke tests for warehouse and Airflow (Aula 3)."""
+"""Deterministic smoke tests for warehouse, Airflow, pipeline, and backfill (Aula 4)."""
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import subprocess
 import time
@@ -12,8 +13,8 @@ import httpx
 from cnpj_intel.lab.cluster import verify_kubeconfig
 from cnpj_intel.lab.config import KUBE_CONTEXT, LabError, LabPaths, run_cmd
 
-SmokeTarget = Literal["warehouse", "airflow"]
-SMOKE_TARGETS: tuple[str, ...] = ("warehouse", "airflow")
+SmokeTarget = Literal["warehouse", "airflow", "pipeline", "backfill"]
+SMOKE_TARGETS: tuple[str, ...] = ("warehouse", "airflow", "pipeline", "backfill")
 
 
 def _kubectl(
@@ -227,13 +228,254 @@ def smoke_airflow(paths: LabPaths) -> str:
     return f"airflow: health OK, 0 import errors, synthetic_smoke run {run_id} succeeded"
 
 
-def run_smoke(paths: LabPaths, target: SmokeTarget = "airflow") -> list[str]:
-    """Run smoke checks for Aula 3 targets and return summary lines."""
+def smoke_pipeline(paths: LabPaths) -> str:
+    """Run cnpj_pipeline (demo 2026-11), reconcile marts, and run cnpj_isolated_audit."""
+    for dag_id in ("cnpj_pipeline", "cnpj_isolated_audit"):
+        _airflow_cli(paths, ["dags", "unpause", dag_id])
+
+    stamp = int(time.time())
+    pipeline_run_id = f"smoke-pipeline-{stamp}"
+    _trigger_and_wait_dag(
+        paths,
+        "cnpj_pipeline",
+        run_id=pipeline_run_id,
+        conf={"mode": "demo", "month": "2026-11"},
+        timeout_s=600,
+    )
+
+    states_raw = _airflow_cli(
+        paths, ["tasks", "states-for-dag-run", "cnpj_pipeline", pipeline_run_id, "-o", "json"]
+    )
+    states = _parse_airflow_json(states_raw)
+    task_map = {item.get("task_id"): item.get("state") for item in states}
+    if not states or any(item.get("state") != "success" for item in states):
+        raise LabError(f"Not all cnpj_pipeline tasks succeeded: {task_map}")
+    for required_prefix in ("resolve_sources", "load_raw_archive", "dbt_warehouse"):
+        if not any(str(tid).startswith(required_prefix) for tid in task_map):
+            raise LabError(f"Expected task '{required_prefix}*' missing in {list(task_map)}")
+
+    fct_count = int(
+        _psql(
+            paths,
+            "warehouse",
+            "warehouse",
+            "SELECT COUNT(*) FROM marts.fct_mercado_cnpj WHERE compet_month = '2026-11'",
+        )
+    )
+    uf_count = int(
+        _psql(
+            paths,
+            "warehouse",
+            "warehouse",
+            "SELECT COUNT(*) FROM marts.dim_uf_resumo WHERE compet_month = '2026-11'",
+        )
+    )
+    estab_sum = int(
+        _psql(
+            paths,
+            "warehouse",
+            "warehouse",
+            "SELECT COALESCE(SUM(estabelecimentos), 0) FROM marts.dim_uf_resumo "
+            "WHERE compet_month = '2026-11'",
+        )
+    )
+    if fct_count <= 0 or uf_count <= 0 or estab_sum != 2000:
+        raise LabError(
+            "Warehouse mart reconciliation mismatch: "
+            f"fct_mercado_cnpj={fct_count}, dim_uf_resumo={uf_count}, "
+            f"sum={estab_sum} (expected 2000)"
+        )
+
+    audit_run_id = f"smoke-audit-{stamp}"
+    _trigger_and_wait_dag(paths, "cnpj_isolated_audit", run_id=audit_run_id, timeout_s=180)
+    return (
+        f"pipeline: cnpj_pipeline={pipeline_run_id}, "
+        f"fct={fct_count}, uf={uf_count}, estab_sum={estab_sum}, audit={audit_run_id}"
+    )
+
+
+def _parse_iso_date(raw: str, label: str) -> dt.date:
+    try:
+        parsed = dt.date.fromisoformat(raw)
+    except ValueError as exc:
+        raise LabError(f"Invalid {label} '{raw}': expected YYYY-MM-DD") from exc
+    if parsed.isoformat() != raw:
+        raise LabError(f"Invalid {label} '{raw}': expected YYYY-MM-DD")
+    return parsed
+
+
+def _expected_months(start_date: dt.date, end_date: dt.date) -> list[str]:
+    cur = start_date.replace(day=1)
+    if cur < start_date:
+        cur = dt.date(cur.year + (cur.month // 12), (cur.month % 12) + 1, 1)
+    months: list[str] = []
+    while cur <= end_date:
+        months.append(cur.strftime("%Y-%m"))
+        cur = dt.date(cur.year + (cur.month // 12), (cur.month % 12) + 1, 1)
+    return months
+
+
+def run_native_backfill(
+    paths: LabPaths,
+    *,
+    dag_id: str = "cnpj_pipeline",
+    from_date: str = "2026-09-01",
+    to_date: str = "2026-10-01",
+    reprocess_behavior: Literal["none", "failed", "completed"] = "none",
+    max_active_runs: int = 1,
+    mode: Literal["demo", "receita"] = "demo",
+    run_on_latest_version: bool | None = None,
+    dry_run: bool = False,
+    wait: bool = True,
+    timeout_s: int = 600,
+) -> str:
+    """Create and optionally wait for an Airflow 3 native backfill across monthly partitions."""
+    start_date = _parse_iso_date(from_date, "from_date")
+    end_date = _parse_iso_date(to_date, "to_date")
+    if start_date > end_date:
+        raise LabError(f"Invalid backfill range: from_date ({from_date}) > to_date ({to_date})")
+    if max_active_runs < 1:
+        raise LabError(f"max_active_runs must be >= 1, got {max_active_runs}")
+
+    if not dry_run:
+        _airflow_cli(paths, ["dags", "unpause", dag_id])
+
+    cmd = [
+        "backfill",
+        "create",
+        "--dag-id",
+        dag_id,
+        "--from-date",
+        f"{start_date.isoformat()}T00:00:00Z",
+        "--to-date",
+        f"{end_date.isoformat()}T00:00:00Z",
+        "--reprocess-behavior",
+        reprocess_behavior,
+        "--max-active-runs",
+        str(max_active_runs),
+        "--dag-run-conf",
+        json.dumps({"mode": mode}),
+        *(["--run-on-latest-version"] if run_on_latest_version is True else []),
+        *(["--no-run-on-latest-version"] if run_on_latest_version is False else []),
+        *(["--dry-run"] if dry_run else []),
+    ]
+    output = _airflow_cli(paths, cmd, timeout=120)
+
+    if dry_run:
+        detail = output or "dry-run ok"
+        return f"backfill ({dag_id} {from_date}..{to_date}, dry-run): {detail}"
+    if not wait:
+        detail = output or "submitted"
+        return f"backfill ({dag_id} {from_date}..{to_date}, no-wait): {detail}"
+
+    expected_months = _expected_months(start_date, end_date)
+    if not expected_months:
+        detail = output or "no start-of-month dates in range"
+        return f"backfill ({dag_id} {from_date}..{to_date}, mode={mode}): {detail}"
+
+    deadline = time.monotonic() + timeout_s
+    month_states: dict[str, str] = {month: "pending" for month in expected_months}
+    while True:
+        raw = _airflow_cli(paths, ["dags", "list-runs", dag_id, "-o", "json"])
+        runs = _parse_airflow_json(raw)
+        by_month: dict[str, list[tuple[int, dict[str, object]]]] = {
+            month: [] for month in expected_months
+        }
+        for idx, run in enumerate(runs):
+            raw_date = str(run.get("logical_date") or run.get("execution_date") or "")
+            month_key = raw_date[:7]
+            if month_key in by_month:
+                by_month[month_key].append((idx, run))
+
+        all_succeeded = True
+        for month in expected_months:
+            indexed_runs = by_month[month]
+            if not indexed_runs:
+                month_states[month] = "pending"
+                all_succeeded = False
+                continue
+
+            states = [str(run.get("state") or "unknown") for _, run in indexed_runs]
+            if any(state in {"queued", "running"} for state in states):
+                month_states[month] = next(s for s in states if s in {"queued", "running"})
+                all_succeeded = False
+                continue
+
+            _, latest = max(
+                indexed_runs,
+                key=lambda item: (
+                    str(item[1].get("start_date") or ""),
+                    str(item[1].get("end_date") or ""),
+                    str(item[1].get("run_id") or item[1].get("dag_run_id") or ""),
+                    item[0],
+                ),
+            )
+            latest_state = str(latest.get("state") or "unknown")
+            month_states[month] = latest_state
+            if latest_state == "failed":
+                run_id = latest.get("run_id") or latest.get("dag_run_id") or "unknown"
+                raise LabError(f"Backfill DAG {dag_id} run {run_id} for {month} failed")
+            if latest_state != "success":
+                all_succeeded = False
+
+        if all_succeeded:
+            return (
+                f"backfill ({dag_id} {from_date}..{to_date}, mode={mode}): "
+                f"months={','.join(expected_months)} succeeded"
+            )
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(3)
+
+    raise LabError(
+        f"Timed out waiting for backfill of {dag_id} ({from_date}..{to_date}): {month_states}"
+    )
+
+
+def smoke_backfill(paths: LabPaths) -> str:
+    """Run Airflow 3 native backfill for 2026-09..2026-10 and reconcile 3 months in Postgres."""
+    backfill_summary = run_native_backfill(
+        paths,
+        dag_id="cnpj_pipeline",
+        from_date="2026-09-01",
+        to_date="2026-10-01",
+        reprocess_behavior="failed",
+        max_active_runs=1,
+        mode="demo",
+        dry_run=False,
+        wait=True,
+        timeout_s=600,
+    )
+    raw_rows = _psql(
+        paths,
+        "warehouse",
+        "warehouse",
+        "SELECT compet_month || '=' || COALESCE(SUM(estabelecimentos), 0) "
+        "FROM marts.dim_uf_resumo "
+        "WHERE compet_month IN ('2026-09', '2026-10', '2026-11') "
+        "GROUP BY compet_month ORDER BY compet_month",
+    )
+    rows = [line.strip() for line in raw_rows.splitlines() if line.strip()]
+    expected = ["2026-09=2000", "2026-10=2000", "2026-11=2000"]
+    if rows != expected:
+        raise LabError(f"Backfill mart reconciliation mismatch: expected {expected}, got {rows}")
+    return (
+        f"backfill: {backfill_summary}; "
+        f"marts reconciled ({', '.join(rows)}; total=6000 establishments)"
+    )
+
+
+def run_smoke(paths: LabPaths, target: SmokeTarget = "pipeline") -> list[str]:
+    """Run smoke checks for Aula 4 targets and return summary lines."""
     verify_kubeconfig(paths.kubeconfig)
     runners = {
         "warehouse": smoke_warehouse,
         "airflow": smoke_airflow,
+        "pipeline": smoke_pipeline,
+        "backfill": smoke_backfill,
     }
     if target not in runners:
-        raise LabError(f"Unsupported smoke target {target!r}; valid targets: warehouse, airflow")
+        raise LabError(
+            f"Unsupported smoke target {target!r}; valid targets: {', '.join(SMOKE_TARGETS)}"
+        )
     return [runners[target](paths)]
