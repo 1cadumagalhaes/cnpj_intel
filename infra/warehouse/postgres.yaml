@@ -1,0 +1,238 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  namespace: data
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+data:
+  01-init.sh: |
+    #!/bin/sh
+    set -eu
+
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
+      -v airflow_pw="$AIRFLOW_DB_PASSWORD" \
+      -v warehouse_pw="$WAREHOUSE_DB_PASSWORD" \
+      -v keda_pw="$KEDA_DB_PASSWORD" <<'SQL'
+    SELECT format('CREATE ROLE airflow LOGIN PASSWORD %L', :'airflow_pw')
+    WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'airflow')
+    \gexec
+    SELECT format('ALTER ROLE airflow WITH LOGIN PASSWORD %L', :'airflow_pw')
+    \gexec
+
+    SELECT format('CREATE ROLE warehouse LOGIN PASSWORD %L', :'warehouse_pw')
+    WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'warehouse')
+    \gexec
+    SELECT format('ALTER ROLE warehouse WITH LOGIN PASSWORD %L', :'warehouse_pw')
+    \gexec
+
+    SELECT format('CREATE ROLE keda LOGIN PASSWORD %L', :'keda_pw')
+    WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'keda')
+    \gexec
+    SELECT format('ALTER ROLE keda WITH LOGIN PASSWORD %L', :'keda_pw')
+    \gexec
+
+    SELECT 'CREATE DATABASE airflow OWNER airflow'
+    WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'airflow')
+    \gexec
+    SELECT 'CREATE DATABASE warehouse OWNER warehouse'
+    WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'warehouse')
+    \gexec
+    SELECT 'CREATE DATABASE keda_queue OWNER keda'
+    WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'keda_queue')
+    \gexec
+    SQL
+
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "airflow" <<'SQL'
+    GRANT ALL PRIVILEGES ON DATABASE airflow TO airflow;
+    ALTER SCHEMA public OWNER TO airflow;
+    GRANT ALL ON SCHEMA public TO airflow;
+    SQL
+
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "warehouse" <<'SQL'
+    GRANT ALL PRIVILEGES ON DATABASE warehouse TO warehouse;
+    ALTER SCHEMA public OWNER TO warehouse;
+    GRANT ALL ON SCHEMA public TO warehouse;
+    CREATE SCHEMA IF NOT EXISTS raw AUTHORIZATION warehouse;
+    CREATE SCHEMA IF NOT EXISTS staging AUTHORIZATION warehouse;
+    CREATE SCHEMA IF NOT EXISTS intermediate AUTHORIZATION warehouse;
+    CREATE SCHEMA IF NOT EXISTS marts AUTHORIZATION warehouse;
+    CREATE SCHEMA IF NOT EXISTS dbt_test__audit AUTHORIZATION warehouse;
+    SQL
+
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "keda_queue" <<'SQL'
+    GRANT ALL PRIVILEGES ON DATABASE keda_queue TO keda;
+    ALTER SCHEMA public OWNER TO keda;
+    GRANT ALL ON SCHEMA public TO keda;
+    CREATE TABLE IF NOT EXISTS validation_jobs (
+      id bigserial PRIMARY KEY,
+      archive_name text NOT NULL,
+      payload_bytes bigint NOT NULL CHECK (payload_bytes >= 0),
+      state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'running', 'done')),
+      consumer_name text,
+      checksum text,
+      queued_at timestamptz NOT NULL DEFAULT now(),
+      started_at timestamptz,
+      finished_at timestamptz
+    );
+    ALTER TABLE validation_jobs OWNER TO keda;
+    GRANT ALL PRIVILEGES ON TABLE validation_jobs TO keda;
+    GRANT USAGE, SELECT ON SEQUENCE validation_jobs_id_seq TO keda;
+    SQL
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+  namespace: data
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: data
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+spec:
+  replicas: 1
+  minReadySeconds: 5
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+        app.kubernetes.io/part-of: cnpj-intel
+        app.kubernetes.io/owner: cnpj-intel
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_DB
+              value: postgres
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-bootstrap
+                  key: postgres-password
+            - name: AIRFLOW_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-bootstrap
+                  key: airflow-password
+            - name: WAREHOUSE_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-bootstrap
+                  key: warehouse-password
+            - name: KEDA_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-bootstrap
+                  key: keda-password
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"]
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"]
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"]
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: postgres-data
+        - name: init
+          configMap:
+            name: postgres-init
+            defaultMode: 0555
+        - name: run
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: data
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
