@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -15,13 +16,21 @@ from cnpj_intel.lab.preflight import CheckResult
 from cnpj_intel.sources import DEMO_ARCHIVES
 
 runner = CliRunner()
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+# TERM must not be "dumb": rich then locks the layout to 80 columns and elides
+# option names ("--reprocess-beha…"), breaking the substring assertions below.
+_HELP_ENV = {"COLUMNS": "200", "NO_COLOR": "1", "TERM": "xterm-256color"}
+
+
+def _plain(text: str) -> str:
+    return _ANSI_RE.sub("", text)
 
 
 def test_cnpj_intel_help() -> None:
-    result = runner.invoke(intel_cli.app, ["--help"])
+    result = runner.invoke(intel_cli.app, ["--help"], env=_HELP_ENV)
     assert result.exit_code == 0
     for cmd in ("seed-demo", "discover", "load", "status"):
-        assert cmd in result.stdout
+        assert cmd in _plain(result.stdout)
 
 
 def test_cnpj_intel_seed_demo_and_discover(tmp_path: Path) -> None:
@@ -52,7 +61,7 @@ def test_cnpj_intel_discover_rejects_invalid_month(tmp_path: Path) -> None:
 
 
 def test_cnpj_lab_help() -> None:
-    result = runner.invoke(lab_cli.app, ["--help"])
+    result = runner.invoke(lab_cli.app, ["--help"], env=_HELP_ENV)
     assert result.exit_code == 0
     for cmd in (
         "preflight",
@@ -64,13 +73,13 @@ def test_cnpj_lab_help() -> None:
         "backfill",
         "status",
     ):
-        assert cmd in result.stdout
+        assert cmd in _plain(result.stdout)
 
 
 def test_cnpj_lab_backfill_help_and_dry_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    help_res = runner.invoke(lab_cli.app, ["backfill", "--help"], env={"COLUMNS": "140"})
+    help_res = runner.invoke(lab_cli.app, ["backfill", "--help"], env=_HELP_ENV)
     assert help_res.exit_code == 0
     for opt in (
         "--dag-id",
@@ -83,7 +92,7 @@ def test_cnpj_lab_backfill_help_and_dry_run(
         "--dry-run",
         "--wait",
     ):
-        assert opt in help_res.stdout
+        assert opt in _plain(help_res.stdout)
 
     fake_paths = LabPaths.from_root(tmp_path)
     monkeypatch.setattr(lab_cli.LabPaths, "from_root", lambda _root=None: fake_paths)
