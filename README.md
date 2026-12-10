@@ -1,25 +1,104 @@
-# CNPJ Intel — Orquestração de Dados em Escala com Kubernetes
+# CNPJ Intel
 
-Repositório incremental do projeto **CNPJ Intel** — pipeline de dados públicos da Receita Federal (Estabelecimentos, Empresas, CNAEs, Municípios e Naturezas Jurídicas) construído passo a passo em **6 aulas progressivas** com **Python (`uv`)**, **PostgreSQL 17 + WhoDB**, **dbt Fusion (`dbt-fusion`)**, **Apache Airflow 3.4 + Astronomer Cosmos (`WATCHER`)**, **Kubernetes (`k3d`)**, **Prometheus + Grafana**, **Argo CD / Argo Workflows** e **KEDA**.
+Pipeline local que lê um mês da base aberta de CNPJ da Receita Federal e grava um mart de mercado em Parquet/PostgreSQL, orquestrado com **Apache Airflow 3.4.0** em um cluster **k3d** na sua máquina. É o laboratório do curso *Engenharia de Dados: Orquestração em Escala com Kubernetes* (Alura).
 
-## Como acompanhar a progressão
+O repositório roda igual em **Linux** e em **Windows (WSL2 + Docker Desktop)**. Todo comando local passa por duas CLIs em Python (`cnpj-intel` e `cnpj-lab`), então você não escreve shell script para operar a stack.
 
-Cada branch `aula-01` .. `aula-06` representa o estado completo e validado do projeto ao final da respectiva aula, encadeada via Pull Requests (`aula-01` → `main`, `aula-02` → `aula-01`, …, `aula-06` → `aula-05`):
+## Comece por aqui
 
-| Branch | Etapa | Foco técnico |
-|---|---|---|
-| `main` | Bootstrap | Visão geral, `.gitignore`, `.gitattributes` e roteiro do projeto |
-| `aula-01` | Aula 1 | Pacote Python `cnpj_intel` (`uv`, Ruff `AIR3`, `ty`, `pytest`), ingestão streaming PostgreSQL e DAG TaskFlow inicial |
-| `aula-02` | Aula 2 | Cluster `k3d`, CLI `cnpj-lab` (paridade Linux + WSL2), `fundamentals` (PSS `restricted`, `OOMKilled`, Quota) e `warehouse` (`PostgreSQL 17` + `WhoDB`) |
-| `aula-03` | Aula 3 | `Dockerfile` multi-stage (`uv` + `dbt-fusion` + Airflow 3.4 slim), projeto `dbt/`, Helm Chart `1.22.0`, `KubernetesExecutor` e DAG Bundles (`LocalDagBundle` / `GitDagBundle`) |
-| `aula-04` | Aula 4 | Escala e resiliência: DTM (`expand`), `Cosmos WATCHER`, perfis K8s (`LIGHT`/`MEDIUM`/`HEAVY`), `@task.kubernetes` (`cnpj_isolated_audit`), testes singulares dbt e Backfill nativo Airflow 3 |
-| `aula-05` | Aula 5 | `Asset` (`CNPJ_MART_ASSET` → `cnpj_mart_metrics`), observabilidade (`Prometheus`, `kube-state-metrics`, `Grafana` com 3 dashboards + alertas), CI completo e GitOps com Argo CD |
-| `aula-06` | Aula 6 | Argo Workflows (`workflow-smoke.yaml` + RBAC), autoscaling orientado a eventos com KEDA (`0 → 2 → 0` em `keda_queue`) e documentação consolidada (`DESIGN.md` e `GUIA.md`) |
+- [`DESIGN.md`](DESIGN.md) — arquitetura, decisões e o porquê de cada peça da stack.
+- [`GUIA.md`](GUIA.md) — passo a passo em 6 aulas, do cluster ao KEDA.
+- [`EVIDENCE/screenshots/`](EVIDENCE/screenshots/) — capturas do laboratório em execução.
+- **Branches progressivas (`aula-01`..`aula-06`) e roadmap:** cada aula possui uma branch independente e funcional (`aula-01` a `aula-06`) organizada no [GitHub Project](https://github.com/users/1cadumagalhaes/projects/1) para você acompanhar a evolução passo a passo.
 
-## Pré-requisitos locais (Linux e Windows WSL2)
+## Requisitos
 
-- Python 3.13 + [`uv`](https://docs.astral.sh/uv/)
-- Docker Engine (Linux) ou Docker Desktop integrado ao Ubuntu no WSL2 (projeto clonado no filesystem Linux `ext4`, nunca em `/mnt/c`)
-- `kubectl`, `helm`, `k3d` v5.9+ (nas branches `aula-02` em diante; use `uv run cnpj-lab preflight` para diagnosticar seu ambiente)
+- **Python 3.13** (`>=3.13,<3.14`) e **`uv`** — o `uv` baixa o interpretador e instala as dependências.
+- **Docker** (daemon rodando), **`k3d` v5.9.0**, **`kubectl`** e **`helm`**.
+- Em Windows, **WSL2 com Docker Desktop** e o clone **dentro do filesystem nativo** do WSL2 (`ext4`), nunca em `/mnt/c`.
 
-Consulte as **Issues**, **Milestones**, **Pull Requests** encadeados e o **GitHub Project** deste repositório para acompanhar cada entrega.
+O `uv run cnpj-lab preflight` verifica tudo isso para você:
+
+- se o clone está em `ext4` e não em `/mnt/c`;
+- se `docker`, `k3d`, `kubectl` e `helm` são binários Linux (rejeita `.exe` expostos por interop no `PATH`);
+- memória do daemon Docker, com a recomendação de `.wslconfig` (`memory=8GB`);
+- limites de `inotify` e as portas locais livres.
+
+## Primeiro uso
+
+```bash
+make setup                 # uv sync --all-groups
+uv run cnpj-lab preflight  # diagnóstico do ambiente (Linux e WSL2)
+uv run cnpj-lab up         # sobe o cluster k3d e a stack core
+uv run cnpj-lab status     # nodes, pods, uso de memória, URLs e caminhos dos segredos
+uv run cnpj-lab smoke --target all
+```
+
+Para derrubar tudo — cluster, registry e artefatos locais — use `uv run cnpj-lab down`.
+
+O `Makefile` é fino, só embrulha as CLIs: `setup`, `lint`, `fmt`, `typecheck`, `test`, `lock`, `check`, `lab-preflight`, `lab-up`, `lab-down`, `lab-smoke`, `lab-status` e `lab-sync-dags`. O `kubeconfig` é isolado em `.local/k3d/kubeconfig`, contexto `k3d-cnpj-intel`: seu `~/.kube/config` não é tocado.
+
+## Stack
+
+**Cluster local**
+
+- **`k3d` v5.9.0** com `rancher/k3s:v1.37.3-k3s1`: 1 server + 1 agent, `--disable=traefik` e um registry OCI local em `127.0.0.1:5111`.
+
+**Dados**
+
+- **PostgreSQL `17.6-alpine`** único em `postgres.data.svc.cluster.local:5432`, hospedando 3 bancos e roles isolados: `airflow` (metastore), `warehouse` (camadas do dbt) e `keda_queue` (fila de validação).
+- **WhoDB `0.142.0`** como interface SQL no navegador, já pré-configurada via Secret (`WHODB_POSTGRES`) com os três perfis.
+- **dbt Fusion `2.0.0-preview.175`** (binário Rust em `/usr/local/bin/dbt`), com `+static_analysis: strict` e `+store_failures: true`: **9 modelos** (5 staging → 2 intermediate → 2 marts) e **42 testes**.
+
+**Orquestração**
+
+- **Apache Airflow `3.4.0`** (`slim`) via Helm Chart `1.22.0`, com `KubernetesExecutor` e `SimpleAuthManager`.
+- **Astronomer Cosmos `1.16.0`** em `ExecutionMode.WATCHER`: um pod executa o `dbt build` e sensores deferrable acompanham modelo por modelo.
+- **DAG Bundles**: `LocalDagBundle` é o padrão no dia a dia; o overlay [`infra/airflow/values-git-bundle.yaml`](infra/airflow/values-git-bundle.yaml) troca para `GitDagBundle` via `dagProcessor.dagBundleConfigList`, com `dag_bundle_storage_path: /opt/airflow/dag_bundles` e `rerun_with_latest_version=False`.
+- **Backfill nativo do Airflow 3** (`schedule="@monthly"`), disparado por `uv run cnpj-lab backfill`.
+- **Assets do Airflow 3**: `cnpj_pipeline` publica `CNPJ_MART_ASSET`, que agenda `cnpj_mart_metrics`.
+
+**Escala, observabilidade e GitOps**
+
+- **KEDA `2.17.2`** escalando workers a partir da fila no PostgreSQL.
+- **Prometheus `v2.55.1`** + **Grafana `11.6.0`** (chart `8.11.3`), scrapeando `airflow-statsd`, `kube-state-metrics` (`kube-state-metrics.monitoring.svc:8080`) e o kubelet via proxy do API server (`kubernetes-kubelet-resource`), com alertas de CNPJ, de import de DAG e de `OOMKilled`. Três dashboards: CNPJ Mart (`/d/cnpj-demo`), **Airflow — Saúde & Execução** (`/d/airflow-health`) e **Kubernetes — Saúde do Cluster** (`/d/kubernetes-health`).
+- **Argo CD `v3.6.4`** + **Argo Workflows `v4.1.7`**.
+
+## DAGs
+
+Cinco DAGs, todas escritas só com o Task SDK (`@dag` / `@task` / `@task.kubernetes`):
+
+| DAG | Para que serve |
+|---|---|
+| `synthetic_smoke` | smoke determinístico do `KubernetesExecutor` |
+| `git_bundle_smoke` | prova o `GitDagBundle` e o import do pacote `cnpj_intel` na imagem |
+| `cnpj_pipeline` | mapeamento dinâmico do mês → `DbtTaskGroup` (Cosmos WATCHER) → `publish_mart_asset` |
+| `cnpj_mart_metrics` | agendada pelo Asset, emite as métricas do mart |
+| `cnpj_isolated_audit` | `@task.kubernetes` em imagem `python:3.13-slim` isolada |
+
+## Portas em `127.0.0.1`
+
+| Serviço | URL |
+|---|---|
+| Airflow 3 (UI e API) | <http://127.0.0.1:18080> |
+| WhoDB (SQL) | <http://127.0.0.1:18081> |
+| Grafana | <http://127.0.0.1:13000/d/cnpj-demo> (também `/d/airflow-health` e `/d/kubernetes-health`) |
+| Prometheus | <http://127.0.0.1:19090> |
+| Registry OCI local | `127.0.0.1:5111` |
+
+As senhas geradas ficam em `.local/secrets/` com permissão `0600`. O `cnpj-lab status` mostra os caminhos.
+
+## Qualidade e estado medido
+
+```bash
+make check                          # ruff check + ruff format --check + ty check + pytest + uv lock --check
+uv run cnpj-lab smoke --target all
+```
+
+Na última medição, `make check` sai com código `0` (`100 passed`) e `uv run cnpj-lab smoke --target all` sai com `0`, com **7/7 PASS** — incluindo o backfill nativo de `2026-09` a `2026-10`. A stack viva ocupa **4423Mi** de RAM (cerca de 4,3 GiB) somando os 2 nodes do k3d.
+
+As 6 capturas do laboratório em execução estão em [`EVIDENCE/screenshots/`](EVIDENCE/screenshots/): DAGs, grafo, assets, backfills, dashboard do Grafana e um `SELECT` no mart pelo WhoDB.
+
+## O que não vai para o Git
+
+`.local/` guarda os ZIPs baixados, os dados materializados, o `kubeconfig` do cluster e os segredos gerados. Nada disso deve ser publicado — o `.gitignore` já cobre esses caminhos.
