@@ -1,0 +1,261 @@
+# Values for apache-airflow/airflow 1.22.0 (Airflow 3.4.0) on k3d.
+airflowVersion: "3.4.0"
+defaultAirflowRepository: k3d-cnpj-registry.localhost:5111/cnpj-intel-airflow
+defaultAirflowTag: "latest"
+executor: KubernetesExecutor
+allowPodLaunching: true
+allowJobLaunching: false
+
+labels:
+  app.kubernetes.io/part-of: cnpj-intel
+  app.kubernetes.io/owner: cnpj-intel
+
+images:
+  airflow:
+    repository: k3d-cnpj-registry.localhost:5111/cnpj-intel-airflow
+    tag: "latest"
+    pullPolicy: IfNotPresent
+  pod_template:
+    repository: k3d-cnpj-registry.localhost:5111/cnpj-intel-airflow
+    tag: "latest"
+    pullPolicy: IfNotPresent
+  statsd:
+    repository: quay.io/prometheus/statsd-exporter
+    tag: "v0.30.0@sha256:378cb79c4ac7d6941e5ed71b1f3cd6f4707cf42c72c104ffe81fa4d9026ef659"
+    pullPolicy: IfNotPresent
+
+# Shared PostgreSQL lives in namespace `data` (`postgres.data.svc.cluster.local`).
+postgresql:
+  enabled: false
+
+redis:
+  enabled: false
+
+data:
+  metadataSecretName: airflow-metadata
+
+fernetKeySecretName: airflow-fernet
+apiSecretKeySecretName: airflow-api-secret
+jwtSecretName: airflow-jwt-secret
+webserverSecretKeySecretName: airflow-webserver-secret
+
+extraEnv: |
+  - name: AIRFLOW_CONN_WAREHOUSE_POSTGRES
+    valueFrom:
+      secretKeyRef:
+        name: airflow-warehouse-conn
+        key: connection
+  - name: WAREHOUSE_PG_HOST
+    value: postgres.data.svc.cluster.local
+  - name: WAREHOUSE_PG_PORT
+    value: "5432"
+  - name: WAREHOUSE_PG_DB
+    value: warehouse
+  - name: WAREHOUSE_PG_USER
+    value: warehouse
+  - name: WAREHOUSE_PG_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: airflow-warehouse-conn
+        key: password
+  - name: DBT_PROJECT_DIR
+    value: /opt/airflow/dbt
+  - name: DBT_EXECUTABLE_PATH
+    value: /usr/local/bin/dbt
+
+config:
+  core:
+    load_examples: 'False'
+    default_timezone: "America/Sao_Paulo"
+    dags_folder: /opt/airflow/dags
+    execute_tasks_new_python_interpreter: 'True'
+    auth_manager: "airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager"
+    simple_auth_manager_users: "admin:admin"
+    simple_auth_manager_passwords_file: "/opt/airflow/secrets/simple-auth-passwords.json"
+  dag_processor:
+    dag_bundle_storage_path: /opt/airflow/dag_bundles
+  kubernetes_executor:
+    delete_worker_pods: 'True'
+    delete_worker_pods_on_failure: 'False'
+    worker_pods_creation_batch_size: '2'
+
+dags:
+  persistence:
+    enabled: false
+  gitSync:
+    enabled: false
+  mountPath: /opt/airflow/dags
+
+volumes:
+  - name: cnpj-dags
+    hostPath:
+      path: /var/lib/cnpj-dags
+      type: Directory
+  - name: dag-bundles
+    emptyDir:
+      sizeLimit: 1Gi
+volumeMounts:
+  - name: cnpj-dags
+    mountPath: /opt/airflow/dags
+    readOnly: true
+  - name: dag-bundles
+    mountPath: /opt/airflow/dag_bundles
+
+securityContexts:
+  pod:
+    runAsUser: 50000
+    runAsGroup: 0
+    fsGroup: 0
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+
+apiServer:
+  enabled: true
+  resources:
+    requests:
+      cpu: 200m
+      memory: 384Mi
+    limits:
+      memory: 1Gi
+  service:
+    type: LoadBalancer
+    ports:
+      - name: api-server
+        port: 8080
+  command: ["bash"]
+  args:
+    - -c
+    - cp /opt/airflow/secrets-ro/simple-auth-passwords.json /opt/airflow/secrets/simple-auth-passwords.json && chmod 600 /opt/airflow/secrets/simple-auth-passwords.json && exec airflow api-server
+  waitForMigrations:
+    enabled: true
+  extraVolumes:
+    - name: airflow-admin-auth
+      secret:
+        secretName: airflow-admin-auth
+        defaultMode: 0440
+    - name: airflow-admin-secrets-rw
+      emptyDir:
+        sizeLimit: 1Mi
+  extraVolumeMounts:
+    - name: airflow-admin-auth
+      mountPath: /opt/airflow/secrets-ro
+      readOnly: true
+    - name: airflow-admin-secrets-rw
+      mountPath: /opt/airflow/secrets
+  startupProbe:
+    initialDelaySeconds: 0
+    timeoutSeconds: 10
+    failureThreshold: 18
+    periodSeconds: 10
+    scheme: HTTP
+  readinessProbe:
+    initialDelaySeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 5
+    periodSeconds: 10
+    scheme: HTTP
+  livenessProbe:
+    initialDelaySeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 5
+    periodSeconds: 10
+    scheme: HTTP
+
+webserver:
+  enabled: false
+
+scheduler:
+  resources:
+    requests:
+      cpu: 200m
+      memory: 384Mi
+    limits:
+      memory: 1Gi
+  logGroomerSidecar:
+    enabled: false
+  startupProbe:
+    initialDelaySeconds: 0
+    timeoutSeconds: 20
+    failureThreshold: 12
+    periodSeconds: 10
+    command: ~
+  livenessProbe:
+    initialDelaySeconds: 10
+    timeoutSeconds: 20
+    failureThreshold: 5
+    periodSeconds: 60
+    command: ~
+
+dagProcessor:
+  enabled: true
+  dagBundleConfigList:
+    - name: dags-folder
+      classpath: airflow.dag_processing.bundles.local.LocalDagBundle
+      kwargs:
+        path: /opt/airflow/dags
+  resources:
+    requests:
+      cpu: 150m
+      memory: 256Mi
+    limits:
+      memory: 768Mi
+  logGroomerSidecar:
+    enabled: false
+
+triggerer:
+  enabled: true
+  persistence:
+    enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      memory: 512Mi
+  logGroomerSidecar:
+    enabled: false
+
+statsd:
+  enabled: true
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 192Mi
+
+workers:
+  kubernetes:
+    resources:
+      requests:
+        cpu: 150m
+        memory: 256Mi
+      limits:
+        memory: 768Mi
+
+# Airflow 3 slim uses SimpleAuthManager (credentials mounted via airflow-admin-auth Secret).
+createUserJob:
+  enabled: false
+
+migrateDatabaseJob:
+  enabled: true
+  useHelmHooks: false
+  ttlSecondsAfterFinished: 300
+  jobAnnotations:
+    argocd.argoproj.io/hook: Sync
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+
+logs:
+  persistence:
+    enabled: false
