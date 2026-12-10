@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - https://github.com/argoproj/argo-workflows/manifests/namespace-install?ref=21748f1a8b8df09c8f8b1d8d3c8d701d93991f29
+namespace: argo
+images:
+  - name: quay.io/argoproj/argocli
+    digest: sha256:7f886a22ed526562d887c132883d99bbef7575d2db7bf123440e59305a65d73f
+  - name: quay.io/argoproj/workflow-controller
+    digest: sha256:a6f0bdc079aef5b1ff0fe2c02239585228ec668850fa0747c7c93bd1be59ddca
