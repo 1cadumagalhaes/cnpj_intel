@@ -1,0 +1,113 @@
+version: 2
+
+sources:
+  - name: raw
+    database: "{{ env_var('WAREHOUSE_PG_DB', 'warehouse') }}"
+    schema: raw
+    config:
+      loaded_at_field: loaded_at
+      freshness:
+        warn_after: {count: 35, period: day}
+        error_after: {count: 45, period: day}
+    tables:
+      - name: cnaes
+        description: "Tabela bruta de códigos CNAE carregada da Receita Federal."
+        columns:
+          - name: compet_month
+            data_type: text
+          - name: source_file
+            data_type: text
+          - name: codigo
+            data_type: text
+          - name: descricao
+            data_type: text
+          - name: loaded_at
+            data_type: timestamptz
+
+      - name: municipios
+        description: "Tabela bruta de municípios carregada da Receita Federal."
+        columns:
+          - name: compet_month
+            data_type: text
+          - name: source_file
+            data_type: text
+          - name: codigo
+            data_type: text
+          - name: descricao
+            data_type: text
+          - name: loaded_at
+            data_type: timestamptz
+
+      - name: naturezas
+        description: "Tabela bruta de naturezas jurídicas carregada da Receita Federal."
+        columns:
+          - name: compet_month
+            data_type: text
+          - name: source_file
+            data_type: text
+          - name: codigo
+            data_type: text
+          - name: descricao
+            data_type: text
+          - name: loaded_at
+            data_type: timestamptz
+
+      - name: empresas
+        description: "Tabela bruta de empresas sem PII carregada dos arquivos Empresas*.zip."
+        columns:
+          - name: compet_month
+            data_type: text
+          - name: source_file
+            data_type: text
+          - name: cnpj_basico
+            data_type: text
+          - name: natureza_juridica_codigo
+            data_type: text
+          - name: porte_empresa_codigo
+            data_type: text
+          - name: loaded_at
+            data_type: timestamptz
+
+      - name: estabelecimentos
+        description: "Tabela bruta de estabelecimentos sem PII carregada dos arquivos Estabelecimentos*.zip."
+        columns:
+          - name: compet_month
+            data_type: text
+          - name: source_file
+            data_type: text
+          - name: cnpj_basico
+            data_type: text
+          - name: cnpj_ordem
+            data_type: text
+          - name: cnpj_dv
+            data_type: text
+          - name: identificador_matriz_filial
+            data_type: text
+          - name: situacao_cadastral
+            data_type: text
+          - name: data_inicio_atividade
+            data_type: text
+          - name: cnae_fiscal_principal
+            data_type: text
+          - name: uf
+            data_type: text
+          - name: municipio_codigo
+            data_type: text
+          - name: loaded_at
+            data_type: timestamptz
+
+      - name: ingestion_runs
+        description: "Log transacional de execuções de ingestão por competência e arquivo."
+        columns:
+          - name: compet_month
+            data_type: text
+          - name: source_file
+            data_type: text
+          - name: row_count
+            data_type: bigint
+          - name: archive_sha256
+            data_type: text
+          - name: duration_seconds
+            data_type: double precision
+          - name: loaded_at
+            data_type: timestamptz

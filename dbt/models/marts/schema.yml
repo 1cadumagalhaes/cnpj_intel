@@ -1,0 +1,41 @@
+version: 2
+
+models:
+  - name: fct_mercado_cnpj
+    description: "Fato agregado do mercado CNPJ por competência, UF, CNAE, situação, matriz/filial, porte e faixa etária."
+    columns:
+      - name: compet_month
+        data_tests:
+          - not_null
+      - name: uf_grupo
+        data_tests:
+          - not_null
+      - name: situacao_cadastral
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["01", "02", "03", "04", "08"]
+      - name: identificador_matriz_filial
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["1", "2"]
+      - name: estabelecimentos
+        data_tests:
+          - not_null
+
+  - name: dim_uf_resumo
+    description: "Resumo de estabelecimentos e empresas distintas por competência e grupo de UF."
+    columns:
+      - name: compet_month
+        data_tests:
+          - not_null
+      - name: uf_grupo
+        data_tests:
+          - not_null
+      - name: "compet_month || ':' || uf_grupo"
+        data_tests:
+          - not_null
+          - unique
