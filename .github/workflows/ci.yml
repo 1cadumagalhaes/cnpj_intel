@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "aula-*"]
+  pull_request:
+    branches: [main, "aula-*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-checks:
+    name: Python checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.13 & dependencies
+        run: |
+          uv python install 3.13
+          uv sync --locked --all-groups
+
+      - name: Run quality gate
+        run: make check
