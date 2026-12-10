@@ -1,0 +1,273 @@
+"""Isolated unit tests for cnpj_intel.lab.{preflight,cluster,secrets,deploy,smoke}."""
+
+from __future__ import annotations
+
+import json
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from cnpj_intel.lab import deploy as lab_deploy
+from cnpj_intel.lab import smoke as lab_smoke
+from cnpj_intel.lab.cluster import render_k3d_config
+from cnpj_intel.lab.config import LabError, LabPaths, repo_identity
+from cnpj_intel.lab.deploy import VALID_MODULES, deploy_modules, resolve_modules
+from cnpj_intel.lab.preflight import (
+    check_binaries,
+    check_docker_daemon,
+    check_inotify,
+    check_ports,
+    check_repo_filesystem,
+    detect_wsl2,
+)
+from cnpj_intel.lab.secrets import (
+    SECRET_GENERATORS,
+    build_warehouse_secrets,
+    ensure_local_secrets,
+)
+from cnpj_intel.lab.smoke import SMOKE_TARGETS, run_smoke, smoke_warehouse
+
+
+def _proc(
+    returncode: int = 0, stdout: str = "", stderr: str = ""
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(
+        args=["cmd"], returncode=returncode, stdout=stdout, stderr=stderr
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Linux version 6.8.0-generic (gcc)", False),
+        ("Linux version 5.15.167.4-microsoft-standard-WSL2", True),
+        ("Linux version 6.6.0-WSL2", True),
+    ],
+)
+def test_detect_wsl2(text: str, expected: bool) -> None:
+    assert detect_wsl2(text) is expected
+
+
+def test_check_repo_filesystem(tmp_path: Path) -> None:
+    assert check_repo_filesystem(Path("/mnt/c/work/repo"), is_wsl2=True).status == "fail"
+    assert check_repo_filesystem(Path("/mnt/c/work/repo"), is_wsl2=False).status == "ok"
+    assert check_repo_filesystem(tmp_path, is_wsl2=True).status == "ok"
+    assert check_repo_filesystem(tmp_path, is_wsl2=False).status == "ok"
+
+
+def test_check_binaries_wsl_interop_and_optional_tools() -> None:
+    def all_linux_with_fusion(name: str) -> str | None:
+        return f"/usr/local/bin/{name}"
+
+    res_ok = check_binaries(
+        which_fn=all_linux_with_fusion,
+        is_wsl2=True,
+        run_fn=lambda _cmd, **_kw: _proc(0, stdout="dbt-fusion 2.0.0-preview.175\n"),
+    )
+    assert all(item.status == "ok" for item in res_ok)
+
+    def wsl_exe_and_missing_optional(name: str) -> str | None:
+        if name == "kubectl":
+            return "/mnt/c/Program Files/kubectl.exe"
+        if name in {"kubeconform", "dbt"}:
+            return None
+        return f"/usr/bin/{name}"
+
+    res_mixed = check_binaries(which_fn=wsl_exe_and_missing_optional, is_wsl2=True)
+    by_name = {item.name: item for item in res_mixed}
+    assert by_name["bin:kubectl"].status == "fail"
+    assert "Windows executable" in by_name["bin:kubectl"].detail
+    assert by_name["bin:kubeconform"].status == "warn"
+    assert by_name["bin:dbt"].status == "warn"
+    assert by_name["bin:docker"].status == "ok"
+
+
+def test_check_docker_daemon_variants() -> None:
+    unreachable = check_docker_daemon(run_fn=lambda _cmd, **_kw: _proc(1, stderr="cannot connect"))
+    assert len(unreachable) == 1
+    assert unreachable[0].status == "fail"
+
+    low_mem_payload = json.dumps({"MemTotal": 4 * 1024**3, "Architecture": "x86_64"})
+    low_mem = check_docker_daemon(run_fn=lambda _cmd, **_kw: _proc(0, stdout=low_mem_payload))
+    by_name = {item.name: item for item in low_mem}
+    assert by_name["docker_daemon"].status == "ok"
+    assert by_name["docker_memory"].status == "warn"
+    assert ".wslconfig" in by_name["docker_memory"].detail
+    assert by_name["docker_arch"].status == "ok"
+    assert "amd64" in by_name["docker_arch"].detail
+
+    ok_payload = json.dumps({"MemTotal": 8 * 1024**3, "Architecture": "aarch64"})
+    ok_res = check_docker_daemon(run_fn=lambda _cmd, **_kw: _proc(0, stdout=ok_payload))
+    by_name_ok = {item.name: item for item in ok_res}
+    assert by_name_ok["docker_memory"].status == "ok"
+    assert "arm64" in by_name_ok["docker_arch"].detail
+
+
+def test_check_inotify() -> None:
+    low = check_inotify(read_text_fn=lambda p: "128\n" if "instances" in p.name else "8192\n")
+    assert low.status == "warn"
+
+    high = check_inotify(read_text_fn=lambda p: "512\n" if "instances" in p.name else "524288\n")
+    assert high.status == "ok"
+
+    def raise_oserror(_path: Path) -> str:
+        raise OSError("unreadable")
+
+    skipped = check_inotify(read_text_fn=raise_oserror)
+    assert skipped.status == "ok"
+
+
+def test_check_ports() -> None:
+    down = check_ports(
+        (18080, 18081),
+        cluster_running_fn=lambda: False,
+        bind_fn=lambda port: port != 18080,
+    )
+    assert down[0].status == "fail"
+    assert down[1].status == "ok"
+
+    up = check_ports(
+        (18080, 18081),
+        cluster_running_fn=lambda: True,
+        bind_fn=lambda port: port != 18080,
+    )
+    assert up[0].status == "ok"
+    assert "running" in up[0].detail
+    assert up[1].status == "ok"
+
+
+def test_repo_identity_and_render_k3d_config(tmp_path: Path) -> None:
+    rid = repo_identity(tmp_path)
+    assert len(rid) == 16
+    assert int(rid, 16) >= 0
+    assert repo_identity(tmp_path) == rid
+
+    dags_dir = tmp_path / "dags"
+    git_dir = tmp_path / "git-origin"
+    dags_dir.mkdir()
+    git_dir.mkdir()
+    template = Path(__file__).resolve().parents[1] / "infra" / "k3d" / "cluster.yaml"
+    output = tmp_path / "out" / "cluster.yaml"
+
+    rendered_path = render_k3d_config(template, output, tmp_path, dags_dir, git_dir, rid)
+    text = rendered_path.read_text(encoding="utf-8")
+    assert "__DAGS_PATH__" not in text
+    assert "__GIT_ORIGIN_PATH__" not in text
+    assert "__REPO_ID__" not in text
+    assert str(dags_dir.resolve()) in text
+    assert str(git_dir.resolve()) in text
+    assert f"cnpj-intel.lab/repo={rid}" in text
+
+    bad_dags = tmp_path / "bad:dir"
+    bad_dags.mkdir()
+    with pytest.raises(LabError, match="Unsupported character"):
+        render_k3d_config(template, output, tmp_path, bad_dags, git_dir, rid)
+
+    bad_template = tmp_path / "bad-cluster.yaml"
+    bad_template.write_text("kind: Simple\n", encoding="utf-8")
+    with pytest.raises(LabError, match="Expected placeholder"):
+        render_k3d_config(bad_template, output, tmp_path, dags_dir, git_dir, rid)
+
+
+def test_secrets_generation_and_payload_builders(tmp_path: Path) -> None:
+    secrets_dir = tmp_path / "secrets"
+    first = ensure_local_secrets(secrets_dir)
+    assert set(first.keys()) == set(SECRET_GENERATORS.keys())
+
+    for filename, value in first.items():
+        path = secrets_dir / filename
+        assert path.is_file()
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        raw = path.read_text(encoding="utf-8")
+        assert not raw.endswith("\n")
+        assert raw == value
+
+    assert len(first["whodb-encryption-key"]) == 64
+    int(first["whodb-encryption-key"], 16)
+
+    second = ensure_local_secrets(secrets_dir)
+    assert second == first
+
+    warehouse_secrets = build_warehouse_secrets(first)
+    assert set(warehouse_secrets.keys()) == {"postgres-bootstrap", "whodb-profiles"}
+    profiles = json.loads(warehouse_secrets["whodb-profiles"]["postgres"])
+    assert [p["alias"] for p in profiles] == ["warehouse", "airflow", "keda_queue"]
+    assert warehouse_secrets["whodb-profiles"]["encryption-key"] == first["whodb-encryption-key"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("core", ["warehouse"]),
+        ("warehouse", ["warehouse"]),
+        ("fundamentals", ["fundamentals"]),
+        ("fundamentals,warehouse", ["warehouse", "fundamentals"]),
+        (["fundamentals", "core"], ["warehouse", "fundamentals"]),
+        ("", ["warehouse"]),
+    ],
+)
+def test_resolve_modules_valid(raw: str | list[str], expected: list[str]) -> None:
+    assert VALID_MODULES == ("warehouse", "fundamentals")
+    assert resolve_modules(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_module", ["airflow", "keda", "observability", "argo", "all", "unknown"]
+)
+def test_resolve_modules_rejects_unknown_or_future(bad_module: str) -> None:
+    with pytest.raises(LabError, match="Unknown module"):
+        resolve_modules(f"warehouse,{bad_module}")
+
+
+def test_deploy_modules_dispatches_warehouse_and_fundamentals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    called: list[tuple[str, set[str]]] = []
+
+    monkeypatch.setattr(lab_deploy, "verify_kubeconfig", lambda _kc: None)
+    monkeypatch.setattr(
+        lab_deploy,
+        "deploy_warehouse",
+        lambda _paths, secrets: called.append(("warehouse", set(secrets.keys()))),
+    )
+    monkeypatch.setattr(
+        lab_deploy,
+        "deploy_fundamentals",
+        lambda _paths, secrets: called.append(("fundamentals", set(secrets.keys()))),
+    )
+
+    deployed = deploy_modules(paths, "fundamentals,core")
+    assert deployed == ["warehouse", "fundamentals"]
+    assert [name for name, _ in called] == ["warehouse", "fundamentals"]
+    assert all("fundamentals-token" in keys for _, keys in called)
+
+
+def test_smoke_warehouse_checks_roles_dbs_and_whodb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    assert SMOKE_TARGETS == ("warehouse",)
+    monkeypatch.setattr(lab_smoke, "verify_kubeconfig", lambda _kc: None)
+
+    def fake_psql(_paths: LabPaths, _user: str, _db: str, query: str, **_kw: object) -> str:
+        if "pg_roles" in query:
+            return "airflow\nkeda\nwarehouse"
+        if "pg_database" in query:
+            return "airflow\nkeda_queue\nwarehouse"
+        raise AssertionError(f"Unexpected query: {query}")
+
+    class _FakeResp:
+        status_code = 200
+
+    monkeypatch.setattr(lab_smoke, "_psql", fake_psql)
+    monkeypatch.setattr(lab_smoke.httpx, "get", lambda *_a, **_kw: _FakeResp())
+
+    summaries = run_smoke(paths, target="warehouse")
+    assert summaries == ["warehouse: Postgres roles/databases OK; WhoDB HTTP 200"]
+
+    monkeypatch.setattr(lab_smoke, "_psql", lambda *_a, **_kw: "warehouse")
+    with pytest.raises(LabError, match="Expected Postgres roles"):
+        smoke_warehouse(paths)
