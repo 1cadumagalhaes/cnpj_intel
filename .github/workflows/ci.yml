@@ -29,20 +29,23 @@ jobs:
           uv python install 3.13
           uv sync --locked --all-groups
 
-      - name: Install dbt Fusion 2.0.0-preview.175 & parse project
+      - name: Install dbt Fusion 2.0.18 & parse project
         env:
+          DBT_ALLOW_EXPERIMENTAL_ADAPTERS: "true"
           WAREHOUSE_PG_HOST: localhost
           WAREHOUSE_PG_PORT: "5432"
           WAREHOUSE_PG_USER: warehouse
           WAREHOUSE_PG_PASSWORD: placeholder
           WAREHOUSE_PG_DB: warehouse
         run: |
-          curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh | bash -s -- --update --version 2.0.0-preview.175
+          curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh | bash -s -- --update --version 2.0.18
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/dbt" --version | grep -q 'dbt-fusion 2.0.0-preview.175'
+          "$HOME/.local/bin/dbt" --version | grep -qx 'dbt 2.0.18'
           "$HOME/.local/bin/dbt" parse --project-dir dbt --profiles-dir dbt
 
       - name: Run quality gate
+        env:
+          DBT_ALLOW_EXPERIMENTAL_ADAPTERS: "true"
         run: make check
 
   k8s-manifests:

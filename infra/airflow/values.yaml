@@ -62,6 +62,8 @@ extraEnv: |
     value: /opt/airflow/dbt
   - name: DBT_EXECUTABLE_PATH
     value: /usr/local/bin/dbt
+  - name: DBT_ALLOW_EXPERIMENTAL_ADAPTERS
+    value: "true"
 
 config:
   core:

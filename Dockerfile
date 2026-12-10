@@ -5,8 +5,8 @@ FROM ghcr.io/astral-sh/uv:0.13.0@sha256:cdc6093146eb3ff6a40107b38f008b789e050e77
 FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS dbt-fusion-builder
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl bash ca-certificates \
-    && curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh | bash -s -- --update --version 2.0.0-preview.175 \
-    && /root/.local/bin/dbt --version | grep -q 'dbt-fusion 2.0.0-preview.175' \
+    && curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh | bash -s -- --update --version 2.0.18 \
+    && /root/.local/bin/dbt --version | grep -qx 'dbt 2.0.18' \
     && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
 FROM apache/airflow:slim-3.4.0-python3.13@sha256:371c258d67cd0a34bac60a28c940b65968b98dff2554e12b981f1df75b4be570
@@ -43,10 +43,12 @@ RUN WAREHOUSE_PG_HOST=localhost \
     WAREHOUSE_PG_USER=warehouse \
     WAREHOUSE_PG_PASSWORD=placeholder \
     WAREHOUSE_PG_DB=warehouse \
+    DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true \
     /usr/local/bin/dbt parse --project-dir /opt/airflow/dbt --profiles-dir /opt/airflow/dbt
 
 ENV AIRFLOW__CORE__EXECUTE_TASKS_NEW_PYTHON_INTERPRETER=True \
     DBT_PROJECT_DIR=/opt/airflow/dbt \
-    DBT_EXECUTABLE_PATH=/usr/local/bin/dbt
+    DBT_EXECUTABLE_PATH=/usr/local/bin/dbt \
+    DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true
 
 USER 50000:0

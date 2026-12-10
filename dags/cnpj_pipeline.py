@@ -46,6 +46,9 @@ def _resolve_dbt_executable() -> str:
 DBT_PROJECT_DIR = _resolve_dbt_dir()
 DBT_MANIFEST_PATH = DBT_PROJECT_DIR / "target" / "manifest.json"
 DBT_EXECUTABLE = _resolve_dbt_executable()
+# dbt 2.0 GA still ships the postgres adapter behind this flag; without it
+# `dbt parse` / `dbt ls` fail with InvalidConfig (dbt1005).
+os.environ.setdefault("DBT_ALLOW_EXPERIMENTAL_ADAPTERS", "true")
 
 
 @dag(
