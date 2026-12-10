@@ -1,4 +1,4 @@
-"""Unit tests for cnpj_intel.ingest and cnpj_intel.db."""
+"""Unit tests for cnpj_intel.ingest, cnpj_intel.db, and cnpj_intel.k8s."""
 
 from __future__ import annotations
 
@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from cosmos import ExecutionConfig, ExecutionMode
 
 from cnpj_intel import db, ingest
 from cnpj_intel.db import build_warehouse_dsn, ensure_raw_schema, open_connection
 from cnpj_intel.ingest import CsvParseError, _CrcVerifiedStream, iter_archive_rows, load_archive
+from cnpj_intel.k8s import LIGHT, MEDIUM, dbt_executor_config
 from cnpj_intel.sources import seed_demo_archives
 
 
@@ -276,3 +278,9 @@ def test_open_connection_validates_timeouts(monkeypatch: pytest.MonkeyPatch) -> 
         "-c statement_timeout=5000 -c idle_in_transaction_session_timeout=3000"
         in captured["kwargs"]["options"]
     )
+
+
+def test_dbt_executor_config_selects_light_for_watcher_and_medium_otherwise() -> None:
+    assert dbt_executor_config(ExecutionConfig(execution_mode=ExecutionMode.WATCHER)) is LIGHT
+    assert dbt_executor_config(ExecutionConfig(execution_mode=ExecutionMode.LOCAL)) is MEDIUM
+    assert dbt_executor_config(ExecutionConfig(execution_mode=ExecutionMode.KUBERNETES)) is MEDIUM

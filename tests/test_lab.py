@@ -1,7 +1,8 @@
-"""Isolated unit tests for cnpj_intel.lab.{preflight,cluster,secrets,deploy,smoke}."""
+"""Isolated unit tests for cnpj_intel.lab.{preflight,cluster,secrets,deploy,smoke} (Aula 3)."""
 
 from __future__ import annotations
 
+import base64
 import json
 import stat
 import subprocess
@@ -13,7 +14,7 @@ from cnpj_intel.lab import deploy as lab_deploy
 from cnpj_intel.lab import smoke as lab_smoke
 from cnpj_intel.lab.cluster import render_k3d_config
 from cnpj_intel.lab.config import LabError, LabPaths, repo_identity
-from cnpj_intel.lab.deploy import VALID_MODULES, deploy_modules, resolve_modules
+from cnpj_intel.lab.deploy import VALID_MODULES, deploy_airflow, resolve_modules
 from cnpj_intel.lab.preflight import (
     check_binaries,
     check_docker_daemon,
@@ -24,10 +25,11 @@ from cnpj_intel.lab.preflight import (
 )
 from cnpj_intel.lab.secrets import (
     SECRET_GENERATORS,
+    build_airflow_secrets,
     build_warehouse_secrets,
     ensure_local_secrets,
 )
-from cnpj_intel.lab.smoke import SMOKE_TARGETS, run_smoke, smoke_warehouse
+from cnpj_intel.lab.smoke import SMOKE_TARGETS, run_smoke, smoke_airflow, smoke_warehouse
 
 
 def _proc(
@@ -193,9 +195,13 @@ def test_secrets_generation_and_payload_builders(tmp_path: Path) -> None:
         assert not raw.endswith("\n")
         assert raw == value
 
+    # Valid URL-safe base64 32-byte Fernet key and 64-char hex encryption key.
+    fernet_raw = base64.urlsafe_b64decode(first["airflow-fernet-key"].encode("ascii"))
+    assert len(fernet_raw) == 32
     assert len(first["whodb-encryption-key"]) == 64
     int(first["whodb-encryption-key"], 16)
 
+    # Idempotent across calls.
     second = ensure_local_secrets(secrets_dir)
     assert second == first
 
@@ -205,60 +211,72 @@ def test_secrets_generation_and_payload_builders(tmp_path: Path) -> None:
     assert [p["alias"] for p in profiles] == ["warehouse", "airflow", "keda_queue"]
     assert warehouse_secrets["whodb-profiles"]["encryption-key"] == first["whodb-encryption-key"]
 
+    airflow_secrets = build_airflow_secrets(first)
+    assert set(airflow_secrets.keys()) == {
+        "airflow-metadata",
+        "airflow-warehouse-conn",
+        "airflow-admin-auth",
+        "airflow-fernet",
+        "airflow-api-secret",
+        "airflow-jwt-secret",
+        "airflow-webserver-secret",
+    }
+    auth_json = json.loads(airflow_secrets["airflow-admin-auth"]["simple-auth-passwords.json"])
+    assert auth_json == {"admin": first["airflow-admin-password"]}
+
 
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
-        ("core", ["warehouse"]),
+        ("core", ["warehouse", "airflow"]),
         ("warehouse", ["warehouse"]),
-        ("fundamentals", ["fundamentals"]),
+        ("airflow", ["airflow"]),
         ("fundamentals,warehouse", ["warehouse", "fundamentals"]),
-        (["fundamentals", "core"], ["warehouse", "fundamentals"]),
-        ("", ["warehouse"]),
+        (["fundamentals", "core"], ["warehouse", "airflow", "fundamentals"]),
+        ("", ["warehouse", "airflow"]),
     ],
 )
 def test_resolve_modules_valid(raw: str | list[str], expected: list[str]) -> None:
-    assert VALID_MODULES == ("warehouse", "fundamentals")
+    assert VALID_MODULES == ("warehouse", "airflow", "fundamentals")
     assert resolve_modules(raw) == expected
 
 
-@pytest.mark.parametrize(
-    "bad_module", ["airflow", "keda", "observability", "argo", "all", "unknown"]
-)
+@pytest.mark.parametrize("bad_module", ["keda", "observability", "argo", "all", "unknown"])
 def test_resolve_modules_rejects_unknown_or_future(bad_module: str) -> None:
     with pytest.raises(LabError, match="Unknown module"):
         resolve_modules(f"warehouse,{bad_module}")
 
 
-def test_deploy_modules_dispatches_warehouse_and_fundamentals(
+def test_deploy_airflow_overrides_all_image_tags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = LabPaths.from_root(tmp_path)
-    called: list[tuple[str, set[str]]] = []
+    secrets = ensure_local_secrets(tmp_path / "secrets")
+    captured_cmds: list[list[str]] = []
 
-    monkeypatch.setattr(lab_deploy, "verify_kubeconfig", lambda _kc: None)
-    monkeypatch.setattr(
-        lab_deploy,
-        "deploy_warehouse",
-        lambda _paths, secrets: called.append(("warehouse", set(secrets.keys()))),
-    )
-    monkeypatch.setattr(
-        lab_deploy,
-        "deploy_fundamentals",
-        lambda _paths, secrets: called.append(("fundamentals", set(secrets.keys()))),
-    )
+    monkeypatch.setattr(lab_deploy, "_ensure_namespace", lambda _paths, _ns: None)
+    monkeypatch.setattr(lab_deploy, "apply_k8s_secret", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(lab_deploy, "_rollout_status", lambda *_args, **_kwargs: None)
 
-    deployed = deploy_modules(paths, "fundamentals,core")
-    assert deployed == ["warehouse", "fundamentals"]
-    assert [name for name, _ in called] == ["warehouse", "fundamentals"]
-    assert all("fundamentals-token" in keys for _, keys in called)
+    def fake_run_cmd(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured_cmds.append(list(cmd))
+        return _proc(0)
+
+    monkeypatch.setattr(lab_deploy, "run_cmd", fake_run_cmd)
+
+    deploy_airflow(paths, secrets, "sha-abc1234", git_bundle=True)
+
+    helm_upgrade = next(cmd for cmd in captured_cmds if cmd[:3] == ["helm", "upgrade", "--install"])
+    set_pairs = [helm_upgrade[i + 1] for i, flag in enumerate(helm_upgrade) if flag == "--set"]
+    assert "defaultAirflowTag=sha-abc1234" in set_pairs
+    assert "images.airflow.tag=sha-abc1234" in set_pairs
+    assert "images.pod_template.tag=sha-abc1234" in set_pairs
+    assert str(paths.root / "infra/airflow/values-git-bundle.yaml") in helm_upgrade
 
 
-def test_smoke_warehouse_checks_roles_dbs_and_whodb(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_smoke_warehouse_and_airflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     paths = LabPaths.from_root(tmp_path)
-    assert SMOKE_TARGETS == ("warehouse",)
+    assert SMOKE_TARGETS == ("warehouse", "airflow")
     monkeypatch.setattr(lab_smoke, "verify_kubeconfig", lambda _kc: None)
 
     def fake_psql(_paths: LabPaths, _user: str, _db: str, query: str, **_kw: object) -> str:
@@ -280,3 +298,32 @@ def test_smoke_warehouse_checks_roles_dbs_and_whodb(
     monkeypatch.setattr(lab_smoke, "_psql", lambda *_a, **_kw: "warehouse")
     with pytest.raises(LabError, match="Expected Postgres roles"):
         smoke_warehouse(paths)
+
+    triggered_run_ids: list[str] = []
+
+    def fake_airflow_cli(_paths: LabPaths, args: list[str], **_kw: object) -> str:
+        if args[:2] == ["dags", "list-import-errors"]:
+            return "[]"
+        if args[:2] == ["dags", "trigger"]:
+            idx = args.index("--run-id")
+            triggered_run_ids.append(args[idx + 1])
+            return "[]"
+        if args[:2] == ["dags", "list-runs"]:
+            return json.dumps([{"run_id": triggered_run_ids[-1], "state": "success"}])
+        return "[]"
+
+    monkeypatch.setattr(lab_smoke, "_airflow_cli", fake_airflow_cli)
+    monkeypatch.setattr(lab_smoke.time, "sleep", lambda _s: None)
+    airflow_summary = smoke_airflow(paths)
+    assert "0 import errors" in airflow_summary
+    assert "synthetic_smoke" in airflow_summary
+
+
+def test_parse_airflow_json_ignores_warning_banner() -> None:
+    raw = (
+        "2026-12-10T03:54:39Z [warning  ] Could not import graphviz.\n"
+        "Run `pip install graphviz` [py.warnings]\n"
+        '[{"dag_id": "cnpj_pipeline", "state": "success"}]\n'
+    )
+    assert lab_smoke._parse_airflow_json(raw) == [{"dag_id": "cnpj_pipeline", "state": "success"}]
+    assert lab_smoke._parse_airflow_json("") == []
