@@ -1,0 +1,20 @@
+/.local/
+/.venv/
+/.pytest_cache/
+/.ruff_cache/
+__pycache__/
+/dbt/target/
+/dbt/logs/
+/dbt/dbt_packages/
+
+# Dados baixados e artefatos de execução do laboratório.
+*.zip
+*.parquet
+*.csv
+*.duckdb
+*.duckdb.wal
+kubeconfig
+kubeconfig.*
+.env*
+*.pem
+*.key
