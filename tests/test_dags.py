@@ -1,0 +1,141 @@
+"""AST contract and Airflow 3.4.0 DagBag tests for Aula 1 DAGs."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import pytest
+from airflow.dag_processing.dagbag import DagBag
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DAGS_DIR = REPO_ROOT / "dags"
+EXPECTED_DAG_FILES = {"cnpj_pipeline.py"}
+EXPECTED_DAG_IDS = {"cnpj_pipeline"}
+DISALLOWED_TOP_LEVEL_IMPORTS = {"psycopg", "httpx", "requests"}
+
+
+def _dag_files() -> list[Path]:
+    return sorted(p for p in DAGS_DIR.glob("*.py") if p.name != "__init__.py")
+
+
+def _top_level_import_roots(tree: ast.Module) -> set[str]:
+    roots: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            roots.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            roots.add(node.module.split(".")[0])
+    return roots
+
+
+def _has_dag_decorator(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for dec in node.decorator_list:
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            if isinstance(target, ast.Name) and target.id == "dag":
+                return True
+            if isinstance(target, ast.Attribute) and target.attr == "dag":
+                return True
+    return False
+
+
+def _has_with_dag_context(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.With):
+            continue
+        for item in node.items:
+            ctx = item.context_expr
+            if isinstance(ctx, ast.Call):
+                func = ctx.func
+                if (isinstance(func, ast.Name) and func.id == "DAG") or (
+                    isinstance(func, ast.Attribute) and func.attr == "DAG"
+                ):
+                    return True
+    return False
+
+
+def _has_sys_path_insert(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr == "insert":
+            val = func.value
+            if (
+                isinstance(val, ast.Attribute)
+                and val.attr == "path"
+                and isinstance(val.value, ast.Name)
+                and val.value.id == "sys"
+            ):
+                return True
+    return False
+
+
+def _has_top_level_io_calls(tree: ast.Module) -> bool:
+    forbidden_calls = {"open_connection", "connect", "get", "post", "urlopen"}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        for node in ast.walk(stmt):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in forbidden_calls:
+                return True
+            if isinstance(func, ast.Attribute) and func.attr in forbidden_calls:
+                return True
+    return False
+
+
+def test_dags_directory_matches_expected_set() -> None:
+    actual = {p.name for p in _dag_files()}
+    assert actual == EXPECTED_DAG_FILES
+
+
+@pytest.mark.parametrize("dag_file", _dag_files(), ids=lambda p: p.name)
+def test_dag_ast_contract(dag_file: Path) -> None:
+    source = dag_file.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(dag_file))
+    assert _has_dag_decorator(tree), f"{dag_file.name} must define at least one @dag"
+    assert not _has_with_dag_context(tree), f"{dag_file.name} must not use `with DAG(...)`"
+    assert not _has_sys_path_insert(tree), f"{dag_file.name} must not call sys.path.insert"
+
+    top_imports = _top_level_import_roots(tree)
+    assert top_imports & DISALLOWED_TOP_LEVEL_IMPORTS == set(), (
+        f"{dag_file.name} imports disallowed runtime/network libs at top level"
+    )
+    assert not _has_top_level_io_calls(tree), (
+        f"{dag_file.name} must not execute DB/network calls at module top level"
+    )
+
+
+def test_airflow_dagbag_parses_all_dags_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AIRFLOW__CORE__LOAD_EXAMPLES", "False")
+
+    bag = DagBag(dag_folder=str(DAGS_DIR))
+    assert bag.import_errors == {}
+    assert set(bag.dags.keys()) == EXPECTED_DAG_IDS
+
+    pipeline_dag = bag.dags["cnpj_pipeline"]
+    assert pipeline_dag.catchup is False
+    assert getattr(pipeline_dag, "schedule", None) is None
+    assert pipeline_dag.start_date is not None
+    assert pipeline_dag.start_date.tzinfo is not None
+    utcoffset = pipeline_dag.start_date.utcoffset()
+    assert utcoffset is not None
+    assert utcoffset.total_seconds() == 0
+
+    expected_order = [
+        "resolve_sources",
+        "load_raw_archives",
+        "build_silver",
+        "build_gold",
+        "build_mart",
+    ]
+    assert set(pipeline_dag.task_ids) == set(expected_order)
+    for upstream_id, downstream_id in zip(expected_order, expected_order[1:], strict=False):
+        upstream_task = pipeline_dag.get_task(upstream_id)
+        assert downstream_id in upstream_task.downstream_task_ids
