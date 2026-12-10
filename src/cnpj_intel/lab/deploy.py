@@ -1,19 +1,26 @@
-"""Module deployments for Aula 3 (warehouse, airflow, fundamentals)."""
+"""Module deployments for Aula 5 (warehouse, airflow, fundamentals, observability, argo)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
+import httpx
 import yaml
 
 from cnpj_intel.lab.cluster import build_and_push_image, sync_git_bundle, verify_kubeconfig
 from cnpj_intel.lab.config import (
     AIRFLOW_CHART_VERSION,
+    ARGOCD_SHA256,
+    ARGOCD_VERSION,
+    GRAFANA_CHART_VERSION,
     KUBE_CONTEXT,
     LabError,
     LabPaths,
+    assert_no_symlinks,
     assert_safe_local_tree,
     run_cmd,
 )
@@ -24,7 +31,13 @@ from cnpj_intel.lab.secrets import (
     ensure_local_secrets,
 )
 
-VALID_MODULES: tuple[str, ...] = ("warehouse", "airflow", "fundamentals")
+VALID_MODULES: tuple[str, ...] = (
+    "warehouse",
+    "airflow",
+    "fundamentals",
+    "observability",
+    "argo",
+)
 CORE_MODULES: tuple[str, ...] = ("warehouse", "airflow")
 
 
@@ -186,6 +199,128 @@ def deploy_fundamentals(paths: LabPaths, secrets: Mapping[str, str]) -> None:
     )
 
 
+def deploy_observability(paths: LabPaths, secrets: Mapping[str, str]) -> None:
+    """Deploy Prometheus, kube-state-metrics, dashboards, and Grafana 8.11.3."""
+    for manifest in ("prometheus.yaml", "kube-state-metrics.yaml", "dashboards.yaml"):
+        _kubectl(paths, ["apply", "-f", str(paths.root / "infra/observability" / manifest)])
+    _kubectl(paths, ["-n", "monitoring", "rollout", "restart", "deployment/prometheus"])
+    apply_k8s_secret(
+        paths.kubeconfig,
+        KUBE_CONTEXT,
+        "monitoring",
+        "grafana-admin-auth",
+        {"admin-user": "admin", "admin-password": secrets["grafana-admin-password"]},
+    )
+    helm_env = _helm_env(paths)
+    try:
+        run_cmd(
+            [
+                "helm",
+                "repo",
+                "add",
+                "grafana",
+                "https://grafana.github.io/helm-charts",
+                "--force-update",
+            ],
+            env=helm_env,
+            timeout=120,
+        )
+        run_cmd(
+            [
+                "helm",
+                "upgrade",
+                "--install",
+                "grafana",
+                "grafana/grafana",
+                "--version",
+                GRAFANA_CHART_VERSION,
+                "--namespace",
+                "monitoring",
+                "--kubeconfig",
+                str(paths.kubeconfig),
+                "--kube-context",
+                KUBE_CONTEXT,
+                "--values",
+                str(paths.root / "infra/observability/grafana-values.yaml"),
+                "--hide-notes",
+                "--wait",
+                "--timeout",
+                "5m",
+            ],
+            env=helm_env,
+            capture=False,
+            timeout=360,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise _cmd_err(exc, "helm upgrade grafana") from exc
+
+    _rollout_status(paths, "monitoring", "deployment/prometheus")
+    _rollout_status(paths, "monitoring", "deployment/kube-state-metrics")
+    _rollout_status(paths, "monitoring", "deployment/grafana")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _fetch_argocd_manifest(paths: LabPaths) -> Path:
+    manifest_path = paths.argo_cache / f"argocd-{ARGOCD_VERSION}-install.yaml"
+    assert_no_symlinks(manifest_path)
+    if manifest_path.is_file() and _sha256_file(manifest_path) == ARGOCD_SHA256:
+        return manifest_path
+
+    url = f"https://raw.githubusercontent.com/argoproj/argo-cd/{ARGOCD_VERSION}/manifests/install.yaml"
+    try:
+        with httpx.Client(timeout=60.0, follow_redirects=True) as client:
+            response = client.get(url)
+            response.raise_for_status()
+            payload = response.content
+    except httpx.HTTPError as exc:
+        raise LabError(f"Failed to download Argo CD {ARGOCD_VERSION} manifest: {exc}") from exc
+
+    actual_sha = hashlib.sha256(payload).hexdigest()
+    if actual_sha != ARGOCD_SHA256:
+        raise LabError(
+            f"Argo CD {ARGOCD_VERSION} manifest SHA-256 mismatch: "
+            f"expected {ARGOCD_SHA256}, got {actual_sha}"
+        )
+    manifest_path.write_bytes(payload)
+    return manifest_path
+
+
+def deploy_argo(paths: LabPaths) -> None:
+    """Install Argo CD v3.6.4 in `argocd` and apply the demo namespace manifest."""
+    assert_safe_local_tree(paths, paths.argo_cache)
+    paths.argo_cache.mkdir(parents=True, exist_ok=True)
+
+    argocd_manifest = _fetch_argocd_manifest(paths)
+    _ensure_namespace(paths, "argocd")
+    _kubectl(
+        paths,
+        ["apply", "--server-side", "--force-conflicts", "-n", "argocd", "-f", str(argocd_manifest)],
+        timeout=180,
+    )
+    _kubectl(
+        paths,
+        [
+            "wait",
+            "--for=condition=Available",
+            "deployment",
+            "--all",
+            "-n",
+            "argocd",
+            "--timeout=5m",
+        ],
+        timeout=310,
+    )
+    _rollout_status(paths, "argocd", "statefulset/argocd-application-controller")
+    _kubectl(paths, ["apply", "-f", str(paths.root / "infra/argo/demo/namespace.yaml")])
+
+
 def resolve_modules(raw_modules: str | Sequence[str]) -> list[str]:
     """Expand 'core' alias and return selected modules in dependency order."""
     if isinstance(raw_modules, str):
@@ -270,4 +405,8 @@ def deploy_modules(
             deploy_airflow(paths, secrets, image_tag, git_bundle=git_bundle)
         elif module == "fundamentals":
             deploy_fundamentals(paths, secrets)
+        elif module == "observability":
+            deploy_observability(paths, secrets)
+        elif module == "argo":
+            deploy_argo(paths)
     return ordered

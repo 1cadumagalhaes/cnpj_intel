@@ -1,7 +1,7 @@
 """Classic-format mirror of ``cnpj_pipeline``: ``with DAG(...)`` + ``PythonOperator``.
 
-Same dynamic ingestion plus dbt Fusion/Cosmos Watcher flow as ``cnpj_pipeline.py``, written
-without ``@dag``/``@task`` so the aula can compare both authoring styles side by side.
+Same ingestion plus dbt Fusion/Cosmos flow as ``cnpj_pipeline.py``, written without
+``@dag``/``@task`` so the aula can compare both authoring styles side by side.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from airflow.providers.standard.operators.python import PythonOperator
-from airflow.sdk import DAG, Param
+from airflow.sdk import DAG, Asset, Param
 from airflow.sdk.definitions.param import ParamsDict
 from cosmos import (
     DbtTaskGroup,
@@ -32,6 +32,10 @@ from cosmos.profiles import PostgresUserPasswordProfileMapping
 from cnpj_intel.k8s import LIGHT, MEDIUM, dbt_executor_config
 
 logger = logging.getLogger(__name__)
+
+CNPJ_MART_ASSET = Asset(
+    "postgres://postgres.data.svc.cluster.local:5432/warehouse/marts/fct_mercado_cnpj"
+)
 
 
 def _resolve_dbt_dir() -> Path:
@@ -115,6 +119,50 @@ def _load_raw_archive(name: str, month: str, mode: str) -> dict[str, int | float
     )
 
 
+def _publish_mart_asset(**context: Any) -> dict[str, int | str]:
+    from cnpj_intel.db import build_warehouse_dsn, open_connection
+
+    month = _resolve_month(context)
+    dsn = build_warehouse_dsn()
+    with open_connection(dsn) as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT
+                COUNT(*)::bigint,
+                COALESCE(SUM(estabelecimentos), 0)::bigint,
+                COALESCE(SUM(conflitos_empresa), 0)::bigint
+            FROM marts.fct_mercado_cnpj
+            WHERE compet_month = %s
+            """,
+            (month,),
+        )
+        mart_row = cur.fetchone()
+        mart_rows = int(mart_row[0]) if mart_row is not None else 0
+        estabelecimentos = int(mart_row[1]) if mart_row is not None else 0
+        conflitos = int(mart_row[2]) if mart_row is not None else 0
+        if mart_rows == 0 or estabelecimentos == 0:
+            raise ValueError(f"marts.fct_mercado_cnpj is empty for month={month}")
+
+        cur.execute(
+            """
+            SELECT COUNT(DISTINCT cnpj_basico)::bigint
+            FROM intermediate.int_estabelecimentos_enriquecidos
+            WHERE compet_month = %s
+            """,
+            (month,),
+        )
+        distinct_row = cur.fetchone()
+        empresas_distintas = int(distinct_row[0]) if distinct_row is not None else 0
+
+    return {
+        "month": month,
+        "mart_rows": mart_rows,
+        "estabelecimentos": estabelecimentos,
+        "empresas_distintas": empresas_distintas,
+        "conflitos": conflitos,
+    }
+
+
 with DAG(
     dag_id="cnpj_pipeline_classic",
     description=(
@@ -127,7 +175,6 @@ with DAG(
     is_paused_upon_creation=True,
     max_active_runs=1,
     max_active_tasks=6,
-    rerun_with_latest_version=False,
     dagrun_timeout=timedelta(hours=2),
     default_args={
         "retries": 2,
@@ -197,4 +244,11 @@ with DAG(
         },
     )
 
-    resolve_sources >> load_raw_archive >> dbt_warehouse
+    publish_mart_asset = PythonOperator(
+        task_id="publish_mart_asset",
+        python_callable=_publish_mart_asset,
+        executor_config=LIGHT,
+        outlets=[CNPJ_MART_ASSET],
+    )
+
+    resolve_sources >> load_raw_archive >> dbt_warehouse >> publish_mart_asset

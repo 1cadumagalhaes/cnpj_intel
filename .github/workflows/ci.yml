@@ -65,6 +65,7 @@ jobs:
       - name: Add Helm repositories
         run: |
           helm repo add apache-airflow https://airflow.apache.org
+          helm repo add grafana https://grafana.github.io/helm-charts
           helm repo update
 
       - name: Render & validate Helm charts
@@ -77,13 +78,21 @@ jobs:
             --values infra/airflow/values.yaml --values infra/airflow/values-git-bundle.yaml \
             | kubeconform -strict -ignore-missing-schemas -summary
 
+          helm template grafana grafana/grafana --version 8.11.3 --namespace monitoring \
+            --values infra/observability/grafana-values.yaml \
+            | kubeconform -strict -ignore-missing-schemas -summary
+
       - name: Validate raw Kubernetes manifests
         run: |
           kubeconform -strict -summary \
             infra/warehouse/namespace.yaml \
             infra/warehouse/postgres.yaml \
             infra/warehouse/whodb.yaml \
-            infra/fundamentals/namespace.yaml
+            infra/fundamentals/namespace.yaml \
+            infra/observability/prometheus.yaml \
+            infra/observability/kube-state-metrics.yaml \
+            infra/observability/dashboards.yaml \
+            infra/argo/demo/namespace.yaml
 
   docker-build:
     name: Docker image build

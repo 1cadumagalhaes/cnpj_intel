@@ -17,10 +17,15 @@ REGISTRY_PORT = 5111
 IMAGE_NAME = "cnpj-intel-airflow"
 
 AIRFLOW_CHART_VERSION = "1.22.0"
+GRAFANA_CHART_VERSION = "8.11.3"
+ARGOCD_VERSION = "v3.6.4"
+ARGOCD_SHA256 = "e26d1a14dac27b38af2929a6936954da00f00d4b9721acae37d2fd1c59b2f88d"
 
 LOCAL_URLS: tuple[tuple[str, str], ...] = (
     ("Airflow UI / API", "http://127.0.0.1:18080"),
     ("WhoDB", "http://127.0.0.1:18081"),
+    ("Grafana", "http://127.0.0.1:13000"),
+    ("Prometheus", "http://127.0.0.1:19090"),
     ("Local Registry", f"http://127.0.0.1:{REGISTRY_PORT}"),
 )
 
@@ -57,6 +62,8 @@ class LabPaths:
     helm_data: Path
     git_origin_dir: Path
     git_origin_repo: Path
+    argo_cache: Path
+    alerts_log: Path
 
     @classmethod
     def from_root(cls, root: Path | None = None) -> LabPaths:
@@ -78,6 +85,8 @@ class LabPaths:
             helm_data=helm_dir / "data",
             git_origin_dir=git_origin_dir,
             git_origin_repo=git_origin_dir / "repo.git",
+            argo_cache=local_dir / "argo" / "cache",
+            alerts_log=local_dir / "alerts" / "alertas.log",
         )
 
     @property

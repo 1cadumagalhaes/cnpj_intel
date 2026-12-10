@@ -1,0 +1,103 @@
+# Values for grafana/grafana 8.11.3 in namespace monitoring.
+image:
+  registry: docker.io
+  repository: grafana/grafana
+  tag: "11.6.0"
+  sha: "62d2b9d20a19714ebfe48d1bb405086081bc602aa053e28cf6d73c7537640dfb"
+  pullPolicy: IfNotPresent
+
+initChownData:
+  enabled: false
+
+testFramework:
+  enabled: false
+
+extraLabels:
+  app.kubernetes.io/part-of: cnpj-intel
+  app.kubernetes.io/owner: cnpj-intel
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 472
+  runAsGroup: 472
+  fsGroup: 472
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
+
+admin:
+  existingSecret: grafana-admin-auth
+  userKey: admin-user
+  passwordKey: admin-password
+
+service:
+  enabled: true
+  type: LoadBalancer
+  port: 3000
+  targetPort: 3000
+
+persistence:
+  enabled: false
+
+extraEmptyDirMounts:
+  - name: tmp
+    mountPath: /tmp
+    sizeLimit: 64Mi
+  - name: logs
+    mountPath: /var/log/grafana
+    sizeLimit: 64Mi
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 384Mi
+
+grafana.ini:
+  users:
+    allow_sign_up: false
+
+extraConfigmapMounts:
+  - name: prometheus-datasource
+    configMap: prometheus-datasource
+    mountPath: /etc/grafana/provisioning/datasources/prometheus.yaml
+    subPath: prometheus.yaml
+    readOnly: true
+
+dashboardProviders:
+  lab.yaml:
+    apiVersion: 1
+    providers:
+      - name: lab
+        type: file
+        folder: CNPJ Intel
+        options:
+          path: /var/lib/grafana/dashboards/lab
+  airflow.yaml:
+    apiVersion: 1
+    providers:
+      - name: airflow
+        type: file
+        folder: Airflow
+        options:
+          path: /var/lib/grafana/dashboards/airflow
+  kubernetes.yaml:
+    apiVersion: 1
+    providers:
+      - name: kubernetes
+        type: file
+        folder: Kubernetes
+        options:
+          path: /var/lib/grafana/dashboards/kubernetes
+
+dashboardsConfigMaps:
+  lab: cnpj-demo-dashboard
+  airflow: airflow-health-dashboard
+  kubernetes: kubernetes-health-dashboard
