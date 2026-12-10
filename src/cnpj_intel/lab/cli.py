@@ -1,4 +1,4 @@
-"""Typer CLI entrypoint for cnpj-lab (Aula 2)."""
+"""Typer CLI entrypoint for cnpj-lab (Aula 3)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,13 @@ from typing import Annotated
 
 import typer
 
-from cnpj_intel.lab.cluster import delete_cluster, ensure_cluster, verify_kubeconfig
+from cnpj_intel.lab.cluster import (
+    build_and_push_image,
+    delete_cluster,
+    ensure_cluster,
+    sync_git_bundle,
+    verify_kubeconfig,
+)
 from cnpj_intel.lab.config import (
     KUBE_CONTEXT,
     LOCAL_URLS,
@@ -27,7 +33,7 @@ from cnpj_intel.lab.smoke import SmokeTarget, run_smoke
 
 app = typer.Typer(
     name="cnpj-lab",
-    help="CLI local portável (Linux + WSL2) para k3d, Postgres, WhoDB e fundamentals.",
+    help="CLI local portável (Linux + WSL2) para k3d, Postgres, Airflow e fundamentals.",
     no_args_is_help=True,
 )
 
@@ -61,9 +67,23 @@ def up(
         str,
         typer.Option(
             "--modules",
-            help="Módulos a subir: core ou lista separada por vírgula (warehouse,fundamentals).",
+            help=(
+                "Módulos a subir: core ou lista separada por vírgula "
+                "(warehouse,airflow,fundamentals)."
+            ),
         ),
     ] = "core",
+    git_bundle: Annotated[
+        bool,
+        typer.Option(
+            "--git-bundle",
+            help="Habilitar GitDagBundle apontando para .local/git-origin/repo.git.",
+        ),
+    ] = False,
+    skip_build: Annotated[
+        bool,
+        typer.Option("--skip-build", help="Pular build/push da imagem Airflow ao subir."),
+    ] = False,
 ) -> None:
     """Executar preflight, garantir cluster k3d isolado e implantar os módulos selecionados."""
     paths = LabPaths.from_root()
@@ -74,7 +94,7 @@ def up(
 
     try:
         ensure_cluster(paths)
-        deployed = deploy_modules(paths, modules)
+        deployed = deploy_modules(paths, modules, git_bundle=git_bundle, skip_build=skip_build)
     except LabError as exc:
         _fail(exc)
     typer.echo(f"Lab pronto ({', '.join(deployed)}). Kubeconfig: {paths.kubeconfig}")
@@ -96,12 +116,34 @@ def down(
     typer.echo("Cluster e segredos locais removidos.")
 
 
+@app.command("build-image")
+def build_image() -> None:
+    """Construir e enviar a imagem Airflow customizada para o registry local (localhost:5111)."""
+    paths = LabPaths.from_root()
+    try:
+        tag = build_and_push_image(paths.root)
+    except LabError as exc:
+        _fail(exc)
+    typer.echo(f"Imagem publicada: localhost:5111/cnpj-intel-airflow:{tag}")
+
+
+@app.command("sync-dags")
+def sync_dags() -> None:
+    """Atualizar o repositório bare local (.local/git-origin/repo.git) com o HEAD atual em main."""
+    paths = LabPaths.from_root()
+    try:
+        sha = sync_git_bundle(paths.root, paths.git_origin_repo)
+    except LabError as exc:
+        _fail(exc)
+    typer.echo(f"GitDagBundle sincronizado: {paths.git_origin_repo} -> main ({sha})")
+
+
 @app.command("smoke")
 def smoke(
     target: Annotated[
         SmokeTarget,
-        typer.Option("--target", help="Alvo do smoke: warehouse."),
-    ] = "warehouse",
+        typer.Option("--target", help="Alvo do smoke: warehouse ou airflow."),
+    ] = "airflow",
 ) -> None:
     """Executar verificações funcionais ponta a ponta no cluster local."""
     paths = LabPaths.from_root()

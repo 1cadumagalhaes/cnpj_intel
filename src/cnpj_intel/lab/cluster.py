@@ -1,4 +1,4 @@
-"""k3d cluster lifecycle, ownership checks, and bare git bundle sync."""
+"""k3d cluster lifecycle, ownership checks, image build/push, and bare git bundle sync."""
 
 from __future__ import annotations
 
@@ -7,12 +7,15 @@ import os
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 from cnpj_intel.lab.config import (
     CLUSTER_NAME,
+    IMAGE_NAME,
     KUBE_CONTEXT,
     REGISTRY_HOST,
+    REGISTRY_PORT,
     LabError,
     LabPaths,
     assert_no_symlinks,
@@ -138,7 +141,7 @@ def verify_cluster_ownership(root: Path) -> None:
 
 
 def _make_world_readable_tree(path: Path) -> None:
-    """Ensure non-root containers can read the bare git repo."""
+    """Ensure non-root Airflow containers (UID 50000) can read the bare git repo."""
     for root_str, dirs, files in os.walk(path):
         root_path = Path(root_str)
         mode = root_path.stat().st_mode
@@ -350,3 +353,40 @@ def delete_cluster(paths: LabPaths, force: bool = False) -> None:
     for target in (paths.k3d_dir, paths.secrets_dir):
         if target.exists():
             shutil.rmtree(target)
+
+
+def build_and_push_image(root: Path) -> str:
+    """Build custom Airflow image and push it to the local k3d registry."""
+    sha_proc = run_cmd(["git", "-C", str(root), "rev-parse", "--short", "HEAD"], check=False)
+    base_sha = (
+        sha_proc.stdout.strip() if sha_proc.returncode == 0 and sha_proc.stdout.strip() else "local"
+    )
+
+    dirty_proc = run_cmd(["git", "-C", str(root), "status", "--porcelain"], check=False)
+    is_dirty = dirty_proc.returncode != 0 or bool((dirty_proc.stdout or "").strip())
+    tag = f"{base_sha}-dirty-{int(time.time())}" if is_dirty else base_sha
+
+    reg_ref = f"{REGISTRY_HOST}:{REGISTRY_PORT}/{IMAGE_NAME}:{tag}"
+    local_ref = f"localhost:{REGISTRY_PORT}/{IMAGE_NAME}:{tag}"
+
+    try:
+        run_cmd(
+            [
+                "docker",
+                "build",
+                "--build-arg",
+                f"OCI_REVISION={base_sha}",
+                "-t",
+                reg_ref,
+                "-t",
+                local_ref,
+                str(root),
+            ],
+            capture=False,
+            timeout=900,
+        )
+        run_cmd(["docker", "push", local_ref], capture=False, timeout=300)
+    except subprocess.CalledProcessError as exc:
+        raise _format_cmd_error(exc, "docker build/push") from exc
+
+    return tag

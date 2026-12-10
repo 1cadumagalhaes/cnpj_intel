@@ -14,8 +14,12 @@ CLUSTER_NAME = "cnpj-intel"
 KUBE_CONTEXT = "k3d-cnpj-intel"
 REGISTRY_HOST = "k3d-cnpj-registry.localhost"
 REGISTRY_PORT = 5111
+IMAGE_NAME = "cnpj-intel-airflow"
+
+AIRFLOW_CHART_VERSION = "1.22.0"
 
 LOCAL_URLS: tuple[tuple[str, str], ...] = (
+    ("Airflow UI / API", "http://127.0.0.1:18080"),
     ("WhoDB", "http://127.0.0.1:18081"),
     ("Local Registry", f"http://127.0.0.1:{REGISTRY_PORT}"),
 )
@@ -48,6 +52,9 @@ class LabPaths:
     kubeconfig: Path
     cluster_yaml: Path
     secrets_dir: Path
+    helm_config: Path
+    helm_cache: Path
+    helm_data: Path
     git_origin_dir: Path
     git_origin_repo: Path
 
@@ -57,6 +64,7 @@ class LabPaths:
         repo_root = (root if root is not None else discover_repo_root()).resolve()
         local_dir = repo_root / ".local"
         k3d_dir = local_dir / "k3d"
+        helm_dir = local_dir / "helm"
         git_origin_dir = local_dir / "git-origin"
         return cls(
             root=repo_root,
@@ -65,6 +73,9 @@ class LabPaths:
             kubeconfig=k3d_dir / "kubeconfig",
             cluster_yaml=k3d_dir / "cluster.yaml",
             secrets_dir=local_dir / "secrets",
+            helm_config=helm_dir / "config",
+            helm_cache=helm_dir / "cache",
+            helm_data=helm_dir / "data",
             git_origin_dir=git_origin_dir,
             git_origin_repo=git_origin_dir / "repo.git",
         )

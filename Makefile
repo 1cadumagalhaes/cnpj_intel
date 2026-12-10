@@ -1,4 +1,4 @@
-.PHONY: setup lint fmt typecheck test lock check lab-preflight lab-up lab-down lab-smoke lab-status
+.PHONY: setup lint fmt typecheck test lock check lab-preflight lab-up lab-down lab-smoke lab-status lab-sync-dags
 
 setup:
 	uv sync --all-groups
@@ -34,3 +34,6 @@ lab-smoke:
 
 lab-status:
 	uv run cnpj-lab status
+
+lab-sync-dags:
+	uv run cnpj-lab sync-dags

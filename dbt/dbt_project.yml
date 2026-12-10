@@ -1,0 +1,27 @@
+name: cnpj_warehouse
+version: "1.0.0"
+config-version: 2
+
+profile: cnpj_warehouse
+
+model-paths: ["models"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+clean-targets: ["target", "dbt_packages"]
+
+models:
+  cnpj_warehouse:
+    +static_analysis: strict
+    staging:
+      +materialized: view
+      +schema: staging
+    intermediate:
+      +materialized: view
+      +schema: intermediate
+    marts:
+      +materialized: table
+      +schema: marts
+
+data_tests:
+  +store_failures: true
+  +schema: dbt_test__audit

@@ -1,23 +1,61 @@
-"""DAG inicial sequencial do CNPJ Intel usando TaskFlow API (Airflow 3).
-
-Na Aula 1, o pipeline orquestra descoberta de fontes, ingestão streaming no
-PostgreSQL e transformação Medalhão inicial em SQL sequencial. Nas Aulas 3 e 4,
-as camadas silver/gold/mart evoluem para modelos dbt Fusion com Cosmos e
-execução distribuída no Kubernetes.
-"""
+"""Main CNPJ pipeline DAG: PostgreSQL ingestion + dbt Fusion via Cosmos on Kubernetes."""
 
 from __future__ import annotations
 
+import os
+import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
 from airflow.sdk import Param, dag, get_current_context, task
+from cosmos import (
+    DbtTaskGroup,
+    ExecutionConfig,
+    ExecutionMode,
+    InvocationMode,
+    LoadMode,
+    ProfileConfig,
+    ProjectConfig,
+    RenderConfig,
+    TestBehavior,
+)
+from cosmos.profiles import PostgresUserPasswordProfileMapping
+
+from cnpj_intel.k8s import LIGHT, MEDIUM, dbt_executor_config
+
+
+def _resolve_dbt_dir() -> Path:
+    env_dir = os.getenv("DBT_PROJECT_DIR")
+    if env_dir and Path(env_dir).is_dir():
+        return Path(env_dir)
+    return Path(__file__).resolve().parent.parent / "dbt"
+
+
+def _resolve_dbt_executable() -> str:
+    if env_bin := os.getenv("DBT_EXECUTABLE_PATH"):
+        return env_bin
+    if found := shutil.which("dbt"):
+        return found
+    local_bin = Path.home() / ".local" / "bin" / "dbt"
+    if local_bin.exists():
+        return str(local_bin)
+    return "dbt"
+
+
+DBT_PROJECT_DIR = _resolve_dbt_dir()
+DBT_MANIFEST_PATH = DBT_PROJECT_DIR / "target" / "manifest.json"
+DBT_EXECUTABLE = _resolve_dbt_executable()
+# dbt 2.0 GA still ships the postgres adapter behind this flag; without it
+# `dbt parse` / `dbt ls` fail with InvalidConfig (dbt1005).
+os.environ.setdefault("DBT_ALLOW_EXPERIMENTAL_ADAPTERS", "true")
 
 
 @dag(
     dag_id="cnpj_pipeline",
-    description="Pipeline sequencial inicial Receita CNPJ -> PostgreSQL (TaskFlow API).",
+    description=(
+        "Ingest Receita CNPJ archives into PostgreSQL and build dbt Fusion marts via Cosmos."
+    ),
     start_date=datetime(2025, 1, 1, tzinfo=UTC),
     schedule=None,
     catchup=False,
@@ -30,13 +68,11 @@ from airflow.sdk import Param, dag, get_current_context, task
         "month": Param("2026-11", type="string"),
         "mode": Param("demo", enum=["demo", "receita"]),
     },
-    tags=["cnpj", "taskflow", "aula-01"],
+    tags=["cnpj", "dbt-fusion", "cosmos", "kubernetes"],
 )
 def cnpj_pipeline() -> None:
-    @task
+    @task(executor_config=LIGHT)
     def resolve_sources() -> dict[str, Any]:
-        import os
-
         from cnpj_intel.sources import ArchiveMode, discover_archives, validate_month
 
         context = get_current_context()
@@ -45,17 +81,16 @@ def cnpj_pipeline() -> None:
         if mode_raw not in ("demo", "receita"):
             raise ValueError(f"Unsupported archive mode: {mode_raw!r}")
         mode: ArchiveMode = mode_raw  # type: ignore[assignment]
-        data_root = Path(os.getenv("CNPJ_DATA_ROOT", ".local/cnpj-data")) / mode
+        data_root = Path(os.getenv("CNPJ_DATA_ROOT", "/tmp/cnpj-data")) / mode  # noqa: S108
         archives = discover_archives(data_root, month, mode=mode)
         return {
             "month": month,
             "mode": mode,
-            "data_root": str(data_root),
             "archives": archives,
         }
 
-    @task
-    def load_raw_archives(source_plan: dict[str, Any]) -> dict[str, Any]:
+    @task(executor_config=MEDIUM)
+    def load_raw_archive(source_plan: dict[str, Any]) -> dict[str, Any]:
         from cnpj_intel.db import build_warehouse_dsn
         from cnpj_intel.ingest import load_archive
         from cnpj_intel.sources import ArchiveMode
@@ -65,7 +100,7 @@ def cnpj_pipeline() -> None:
         if mode_raw not in ("demo", "receita"):
             raise ValueError(f"Unsupported archive mode: {mode_raw!r}")
         mode: ArchiveMode = mode_raw  # type: ignore[assignment]
-        data_root = Path(str(source_plan["data_root"]))
+        data_root = Path(os.getenv("CNPJ_DATA_ROOT", "/tmp/cnpj-data")) / mode  # noqa: S108
         dsn = build_warehouse_dsn()
 
         results = [
@@ -78,64 +113,44 @@ def cnpj_pipeline() -> None:
             "total_rows": sum(int(item["rows"]) for item in results),
         }
 
-    @task
-    def build_silver(ingest_summary: dict[str, Any]) -> dict[str, Any]:
-        """Valida a camada raw e prepara a camada silver (evolui para dbt Fusion na Aula 3)."""
-        from cnpj_intel.db import build_warehouse_dsn, fetch_ingestion_status, open_connection
-
-        month = str(ingest_summary["month"])
-        with open_connection(build_warehouse_dsn()) as conn:
-            runs = fetch_ingestion_status(conn, month=month)
-        return {
-            "month": month,
-            "layer": "silver",
-            "ingestion_runs": len(runs),
-            "total_rows": sum(int(run["rows"]) for run in runs),
-        }
-
-    @task
-    def build_gold(silver_summary: dict[str, Any]) -> dict[str, Any]:
-        """Consolida métricas intermediárias (evolui para dbt intermediate na Aula 3)."""
-        from cnpj_intel.db import build_warehouse_dsn, open_connection
-
-        month = str(silver_summary["month"])
-        with open_connection(build_warehouse_dsn()) as conn, conn.cursor() as cur:
-            cur.execute(
-                "SELECT COUNT(*)::bigint FROM raw.estabelecimentos WHERE compet_month = %s",
-                (month,),
-            )
-            row = cur.fetchone()
-        return {
-            "month": month,
-            "layer": "gold",
-            "estabelecimentos": int(row[0]) if row is not None else 0,
-        }
-
-    @task
-    def build_mart(gold_summary: dict[str, Any]) -> dict[str, Any]:
-        """Finaliza a camada mart do CNPJ Intel (evolui para dbt marts + Asset nas Aulas 3-5)."""
-        from cnpj_intel.db import build_warehouse_dsn, open_connection
-
-        month = str(gold_summary["month"])
-        with open_connection(build_warehouse_dsn()) as conn, conn.cursor() as cur:
-            cur.execute(
-                "SELECT COUNT(DISTINCT cnpj_basico)::bigint "
-                "FROM raw.empresas WHERE compet_month = %s",
-                (month,),
-            )
-            row = cur.fetchone()
-        return {
-            "month": month,
-            "layer": "mart",
-            "estabelecimentos": int(gold_summary["estabelecimentos"]),
-            "empresas_distintas": int(row[0]) if row is not None else 0,
-        }
+    has_manifest = DBT_MANIFEST_PATH.exists()
+    execution_config = ExecutionConfig(
+        execution_mode=ExecutionMode.LOCAL,
+        invocation_mode=InvocationMode.SUBPROCESS,
+        dbt_executable_path=DBT_EXECUTABLE,
+    )
+    dbt_warehouse = DbtTaskGroup(
+        group_id="dbt_warehouse",
+        project_config=ProjectConfig(
+            dbt_project_path=DBT_PROJECT_DIR,
+            manifest_path=DBT_MANIFEST_PATH if has_manifest else None,
+            project_name="cnpj_warehouse",
+            install_dbt_deps=False,
+        ),
+        profile_config=ProfileConfig(
+            profile_name="cnpj_warehouse",
+            target_name="local",
+            profile_mapping=PostgresUserPasswordProfileMapping(
+                conn_id="warehouse_postgres",
+                profile_args={"schema": "marts", "threads": 4},
+            ),
+        ),
+        render_config=RenderConfig(
+            load_method=LoadMode.DBT_MANIFEST if has_manifest else LoadMode.DBT_LS,
+            invocation_mode=InvocationMode.SUBPROCESS,
+            dbt_executable_path=DBT_EXECUTABLE,
+            test_behavior=TestBehavior.AFTER_ALL,
+            emit_datasets=False,
+        ),
+        execution_config=execution_config,
+        operator_args={
+            "executor_config": dbt_executor_config(execution_config),
+        },
+    )
 
     sources = resolve_sources()
-    loaded = load_raw_archives(cast(dict[str, Any], sources))
-    silver = build_silver(cast(dict[str, Any], loaded))
-    gold = build_gold(cast(dict[str, Any], silver))
-    build_mart(cast(dict[str, Any], gold))
+    loaded = load_raw_archive(cast(dict[str, Any], sources))
+    loaded >> dbt_warehouse
 
 
 cnpj_pipeline()
