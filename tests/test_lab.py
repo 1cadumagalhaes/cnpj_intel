@@ -1,4 +1,4 @@
-"""Isolated unit tests for cnpj_intel.lab.{preflight,cluster,secrets,deploy,smoke} (Aula 3)."""
+"""Isolated unit tests for cnpj_intel.lab.{preflight,cluster,secrets,deploy,smoke} (Aula 4)."""
 
 from __future__ import annotations
 
@@ -29,7 +29,15 @@ from cnpj_intel.lab.secrets import (
     build_warehouse_secrets,
     ensure_local_secrets,
 )
-from cnpj_intel.lab.smoke import SMOKE_TARGETS, run_smoke, smoke_airflow, smoke_warehouse
+from cnpj_intel.lab.smoke import (
+    SMOKE_TARGETS,
+    run_native_backfill,
+    run_smoke,
+    smoke_airflow,
+    smoke_backfill,
+    smoke_pipeline,
+    smoke_warehouse,
+)
 
 
 def _proc(
@@ -274,9 +282,13 @@ def test_deploy_airflow_overrides_all_image_tags(
     assert str(paths.root / "infra/airflow/values-git-bundle.yaml") in helm_upgrade
 
 
+def test_smoke_targets_orders_backfill_after_pipeline() -> None:
+    assert SMOKE_TARGETS.index("backfill") == SMOKE_TARGETS.index("pipeline") + 1
+    assert SMOKE_TARGETS == ("warehouse", "airflow", "pipeline", "backfill")
+
+
 def test_smoke_warehouse_and_airflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     paths = LabPaths.from_root(tmp_path)
-    assert SMOKE_TARGETS == ("warehouse", "airflow")
     monkeypatch.setattr(lab_smoke, "verify_kubeconfig", lambda _kc: None)
 
     def fake_psql(_paths: LabPaths, _user: str, _db: str, query: str, **_kw: object) -> str:
@@ -319,6 +331,248 @@ def test_smoke_warehouse_and_airflow(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert "synthetic_smoke" in airflow_summary
 
 
+def test_smoke_pipeline_checks_tasks_marts_and_isolated_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    triggered: list[tuple[str, str]] = []
+
+    def fake_airflow_cli(_paths: LabPaths, args: list[str], **_kw: object) -> str:
+        if args[:2] == ["dags", "trigger"]:
+            dag_id = args[2]
+            run_id = args[args.index("--run-id") + 1]
+            triggered.append((dag_id, run_id))
+            return "[]"
+        if args[:2] == ["dags", "list-runs"]:
+            dag_id = args[2]
+            run_id = next(rid for d, rid in reversed(triggered) if d == dag_id)
+            return json.dumps([{"run_id": run_id, "state": "success"}])
+        if args[:2] == ["tasks", "states-for-dag-run"]:
+            return json.dumps(
+                [
+                    {"task_id": "resolve_sources", "state": "success"},
+                    {"task_id": "load_raw_archive", "state": "success"},
+                    {"task_id": "dbt_warehouse.dbt_producer_watcher", "state": "success"},
+                    {"task_id": "dbt_warehouse.dbt_test", "state": "success"},
+                ]
+            )
+        return "[]"
+
+    def fake_psql(_paths: LabPaths, _user: str, _db: str, query: str, **_kw: object) -> str:
+        if "fct_mercado_cnpj" in query:
+            return "25"
+        if "COUNT(*)" in query and "dim_uf_resumo" in query:
+            return "22"
+        if "SUM(estabelecimentos)" in query:
+            return "2000"
+        raise AssertionError(f"Unexpected query: {query}")
+
+    monkeypatch.setattr(lab_smoke, "_airflow_cli", fake_airflow_cli)
+    monkeypatch.setattr(lab_smoke, "_psql", fake_psql)
+    monkeypatch.setattr(lab_smoke.time, "sleep", lambda _s: None)
+
+    summary = smoke_pipeline(paths)
+    assert [d for d, _ in triggered] == ["cnpj_pipeline", "cnpj_isolated_audit"]
+    assert "fct=25, uf=22, estab_sum=2000" in summary
+
+
+@pytest.mark.parametrize(
+    ("from_date", "to_date", "max_active_runs"),
+    [
+        ("2026-13-01", "2026-10-01", 1),
+        ("2026-09-01", "not-a-date", 1),
+        ("20260901", "2026-10-01", 1),
+        ("2026-10-01", "2026-09-01", 1),
+        ("2026-09-01", "2026-10-01", 0),
+    ],
+)
+def test_run_native_backfill_validates_inputs(
+    tmp_path: Path, from_date: str, to_date: str, max_active_runs: int
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    with pytest.raises(LabError):
+        run_native_backfill(
+            paths,
+            from_date=from_date,
+            to_date=to_date,
+            max_active_runs=max_active_runs,
+        )
+
+
+def test_run_native_backfill_dry_run_skips_unpause_and_polling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    calls: list[list[str]] = []
+
+    def fake_airflow_cli(_paths: LabPaths, args: list[str], **_kwargs: object) -> str:
+        calls.append(list(args))
+        return "Dry run complete"
+
+    monkeypatch.setattr(lab_smoke, "_airflow_cli", fake_airflow_cli)
+
+    summary = run_native_backfill(
+        paths,
+        from_date="2026-09-01",
+        to_date="2026-10-01",
+        mode="demo",
+        dry_run=True,
+    )
+
+    assert len(calls) == 1
+    assert calls[0][:2] == ["backfill", "create"]
+    assert "2026-09-01T00:00:00Z" in calls[0]
+    assert "2026-10-01T00:00:00Z" in calls[0]
+    assert "--dry-run" in calls[0]
+    assert "--dag-run-conf" in calls[0]
+    assert "--run-on-latest-version" not in calls[0]
+    assert "--no-run-on-latest-version" not in calls[0]
+    assert "Dry run complete" in summary
+
+
+@pytest.mark.parametrize(
+    ("run_on_latest_version", "expected_flag", "unexpected_flag"),
+    [
+        (True, "--run-on-latest-version", "--no-run-on-latest-version"),
+        (False, "--no-run-on-latest-version", "--run-on-latest-version"),
+    ],
+)
+def test_run_native_backfill_run_on_latest_version_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_on_latest_version: bool,
+    expected_flag: str,
+    unexpected_flag: str,
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    calls: list[list[str]] = []
+
+    def fake_airflow_cli(_paths: LabPaths, args: list[str], **_kwargs: object) -> str:
+        calls.append(list(args))
+        return "Dry run complete"
+
+    monkeypatch.setattr(lab_smoke, "_airflow_cli", fake_airflow_cli)
+
+    run_native_backfill(
+        paths,
+        run_on_latest_version=run_on_latest_version,
+        dry_run=True,
+    )
+
+    assert len(calls) == 1
+    assert expected_flag in calls[0]
+    assert unexpected_flag not in calls[0]
+
+
+def test_run_native_backfill_wait_handles_tz_offset_and_fails_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    calls: list[list[str]] = []
+    poll_responses = iter(
+        [
+            json.dumps(
+                [
+                    {
+                        "run_id": "backfill__2026-09",
+                        "logical_date": "2026-09-01T03:00:00+00:00",
+                        "state": "success",
+                    },
+                    {
+                        "run_id": "backfill__2026-10",
+                        "logical_date": "2026-10-01T03:00:00+00:00",
+                        "state": "running",
+                    },
+                ]
+            ),
+            json.dumps(
+                [
+                    {
+                        "run_id": "backfill__2026-09",
+                        "logical_date": "2026-09-01T03:00:00+00:00",
+                        "state": "success",
+                    },
+                    {
+                        "run_id": "backfill__2026-10",
+                        "logical_date": "2026-10-01T03:00:00+00:00",
+                        "state": "success",
+                    },
+                ]
+            ),
+        ]
+    )
+
+    def fake_airflow_cli(_paths: LabPaths, args: list[str], **_kwargs: object) -> str:
+        calls.append(list(args))
+        if args[:2] == ["dags", "list-runs"]:
+            return next(poll_responses)
+        return "created"
+
+    monkeypatch.setattr(lab_smoke, "_airflow_cli", fake_airflow_cli)
+    monkeypatch.setattr(lab_smoke.time, "sleep", lambda _s: None)
+
+    summary = run_native_backfill(
+        paths,
+        from_date="2026-09-01",
+        to_date="2026-10-01",
+        wait=True,
+        timeout_s=60,
+    )
+    assert calls[0] == ["dags", "unpause", "cnpj_pipeline"]
+    assert calls[1][:2] == ["backfill", "create"]
+    assert "months=2026-09,2026-10 succeeded" in summary
+
+    def fail_fast_cli(_paths: LabPaths, args: list[str], **_kwargs: object) -> str:
+        if args[:2] == ["dags", "list-runs"]:
+            return json.dumps(
+                [
+                    {
+                        "run_id": "backfill__2026-09",
+                        "logical_date": "2026-09-01T03:00:00+00:00",
+                        "state": "failed",
+                    },
+                ]
+            )
+        return "created"
+
+    monkeypatch.setattr(lab_smoke, "_airflow_cli", fail_fast_cli)
+    with pytest.raises(LabError, match="2026-09 failed"):
+        run_native_backfill(
+            paths,
+            from_date="2026-09-01",
+            to_date="2026-10-01",
+            wait=True,
+            timeout_s=60,
+        )
+
+
+def test_smoke_backfill_reconciles_three_months(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    monkeypatch.setattr(
+        lab_smoke,
+        "run_native_backfill",
+        lambda *_args, **_kwargs: "backfill (cnpj_pipeline 2026-09-01..2026-10-01, mode=demo): ok",
+    )
+    monkeypatch.setattr(
+        lab_smoke,
+        "_psql",
+        lambda *_args, **_kwargs: "2026-09=2000\n2026-10=2000\n2026-11=2000",
+    )
+
+    summary = smoke_backfill(paths)
+    assert "6000" in summary
+
+    monkeypatch.setattr(
+        lab_smoke,
+        "_psql",
+        lambda *_args, **_kwargs: "2026-09=2000\n2026-11=2000",
+    )
+    with pytest.raises(LabError, match="reconciliation mismatch"):
+        smoke_backfill(paths)
+
+
 def test_parse_airflow_json_ignores_warning_banner() -> None:
     raw = (
         "2026-12-10T03:54:39Z [warning  ] Could not import graphviz.\n"
@@ -327,3 +581,31 @@ def test_parse_airflow_json_ignores_warning_banner() -> None:
     )
     assert lab_smoke._parse_airflow_json(raw) == [{"dag_id": "cnpj_pipeline", "state": "success"}]
     assert lab_smoke._parse_airflow_json("") == []
+
+
+def test_psql_uses_stdin_when_variables_provided(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    captured: list[tuple[list[str], str | None]] = []
+
+    def fake_kubectl(
+        _paths: LabPaths, args: list[str], *, input_text: str | None = None, **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        captured.append((list(args), input_text))
+        return _proc(0, stdout="2|2\n")
+
+    monkeypatch.setattr(lab_smoke, "_kubectl", fake_kubectl)
+
+    out = lab_smoke._psql(
+        paths,
+        "keda",
+        "keda_queue",
+        "SELECT COUNT(*) FROM validation_jobs WHERE id IN (:id1, :id2)",
+        variables={"id1": "1", "id2": "2"},
+    )
+    assert out == "2|2"
+    args, input_text = captured[0]
+    assert args[:2] == ["exec", "-i"]
+    assert args[-2:] == ["-f", "-"]
+    assert input_text == "SELECT COUNT(*) FROM validation_jobs WHERE id IN (:id1, :id2);\n"

@@ -1,4 +1,4 @@
-"""Typer CLI tests for cnpj-intel and cnpj-lab (Aula 3)."""
+"""Typer CLI tests for cnpj-intel and cnpj-lab (Aula 4)."""
 
 from __future__ import annotations
 
@@ -54,9 +54,74 @@ def test_cnpj_intel_discover_rejects_invalid_month(tmp_path: Path) -> None:
 def test_cnpj_lab_help() -> None:
     result = runner.invoke(lab_cli.app, ["--help"])
     assert result.exit_code == 0
-    for cmd in ("preflight", "up", "down", "build-image", "sync-dags", "smoke", "status"):
+    for cmd in (
+        "preflight",
+        "up",
+        "down",
+        "build-image",
+        "sync-dags",
+        "smoke",
+        "backfill",
+        "status",
+    ):
         assert cmd in result.stdout
-    assert "backfill" not in result.stdout
+
+
+def test_cnpj_lab_backfill_help_and_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    help_res = runner.invoke(lab_cli.app, ["backfill", "--help"], env={"COLUMNS": "140"})
+    assert help_res.exit_code == 0
+    for opt in (
+        "--dag-id",
+        "--from-date",
+        "--to-date",
+        "--reprocess-behavior",
+        "--max-active-runs",
+        "--mode",
+        "--run-on-latest-version",
+        "--dry-run",
+        "--wait",
+    ):
+        assert opt in help_res.stdout
+
+    fake_paths = LabPaths.from_root(tmp_path)
+    monkeypatch.setattr(lab_cli.LabPaths, "from_root", lambda _root=None: fake_paths)
+    verified: list[Path] = []
+    monkeypatch.setattr(lab_cli, "verify_kubeconfig", lambda kc: verified.append(kc))
+
+    captured_kwargs: list[dict[str, object]] = []
+
+    def fake_run_native_backfill(paths: LabPaths, **kwargs: object) -> str:
+        assert paths == fake_paths
+        captured_kwargs.append(kwargs)
+        return "backfill (cnpj_pipeline 2026-09-01..2026-10-01, dry-run): ok"
+
+    monkeypatch.setattr(lab_cli, "run_native_backfill", fake_run_native_backfill)
+
+    res = runner.invoke(lab_cli.app, ["backfill", "--dry-run"])
+    assert res.exit_code == 0
+    assert verified == [fake_paths.kubeconfig]
+    assert captured_kwargs == [
+        {
+            "dag_id": "cnpj_pipeline",
+            "from_date": "2026-09-01",
+            "to_date": "2026-10-01",
+            "reprocess_behavior": "none",
+            "max_active_runs": 1,
+            "mode": "demo",
+            "run_on_latest_version": None,
+            "dry_run": True,
+            "wait": True,
+        }
+    ]
+    assert "dry-run" in res.stdout
+
+    no_latest_res = runner.invoke(
+        lab_cli.app, ["backfill", "--no-run-on-latest-version", "--dry-run"]
+    )
+    assert no_latest_res.exit_code == 0
+    assert captured_kwargs[-1]["run_on_latest_version"] is False
 
 
 def test_cnpj_lab_preflight_json_ok_and_fail(
