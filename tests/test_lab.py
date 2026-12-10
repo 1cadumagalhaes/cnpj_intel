@@ -1,4 +1,4 @@
-"""Isolated unit tests for cnpj_intel.lab.{preflight,cluster,secrets,deploy,smoke} (Aula 4)."""
+"""Isolated unit tests for cnpj_intel.lab.{preflight,cluster,secrets,deploy,smoke} (Aula 5)."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ from cnpj_intel.lab.smoke import (
     run_smoke,
     smoke_airflow,
     smoke_backfill,
+    smoke_observability,
     smoke_pipeline,
     smoke_warehouse,
 )
@@ -240,16 +241,17 @@ def test_secrets_generation_and_payload_builders(tmp_path: Path) -> None:
         ("warehouse", ["warehouse"]),
         ("airflow", ["airflow"]),
         ("fundamentals,warehouse", ["warehouse", "fundamentals"]),
-        (["fundamentals", "core"], ["warehouse", "airflow", "fundamentals"]),
+        (["observability", "airflow"], ["airflow", "observability"]),
+        (["argo", "fundamentals", "core"], ["warehouse", "airflow", "fundamentals", "argo"]),
         ("", ["warehouse", "airflow"]),
     ],
 )
 def test_resolve_modules_valid(raw: str | list[str], expected: list[str]) -> None:
-    assert VALID_MODULES == ("warehouse", "airflow", "fundamentals")
+    assert VALID_MODULES == ("warehouse", "airflow", "fundamentals", "observability", "argo")
     assert resolve_modules(raw) == expected
 
 
-@pytest.mark.parametrize("bad_module", ["keda", "observability", "argo", "all", "unknown"])
+@pytest.mark.parametrize("bad_module", ["keda", "all", "unknown"])
 def test_resolve_modules_rejects_unknown_or_future(bad_module: str) -> None:
     with pytest.raises(LabError, match="Unknown module"):
         resolve_modules(f"warehouse,{bad_module}")
@@ -284,7 +286,7 @@ def test_deploy_airflow_overrides_all_image_tags(
 
 def test_smoke_targets_orders_backfill_after_pipeline() -> None:
     assert SMOKE_TARGETS.index("backfill") == SMOKE_TARGETS.index("pipeline") + 1
-    assert SMOKE_TARGETS == ("warehouse", "airflow", "pipeline", "backfill")
+    assert SMOKE_TARGETS == ("warehouse", "airflow", "pipeline", "backfill", "observability")
 
 
 def test_smoke_warehouse_and_airflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -609,3 +611,198 @@ def test_psql_uses_stdin_when_variables_provided(
     assert args[:2] == ["exec", "-i"]
     assert args[-2:] == ["-f", "-"]
     assert input_text == "SELECT COUNT(*) FROM validation_jobs WHERE id IN (:id1, :id2);\n"
+
+
+class _FakeResponse:
+    def __init__(self, payload: object, status_code: int = 200) -> None:
+        self._payload = payload
+        self.status_code = status_code
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise AssertionError(f"unexpected status {self.status_code}")
+
+    def json(self) -> object:
+        return self._payload
+
+
+def _query_payload(value: str) -> dict[str, object]:
+    return {"data": {"result": [{"value": [0, value]}]}}
+
+
+def test_deploy_observability_applies_all_manifests_and_restarts_prometheus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    secrets = {"grafana-admin-password": "pw"}
+    kubectl_args: list[list[str]] = []
+    rollouts: list[tuple[str, str]] = []
+    run_cmds: list[list[str]] = []
+    secrets_applied: list[str] = []
+
+    monkeypatch.setattr(
+        lab_deploy,
+        "_kubectl",
+        lambda _paths, args, **_kwargs: kubectl_args.append(list(args)) or _proc(0),
+    )
+    monkeypatch.setattr(
+        lab_deploy,
+        "_rollout_status",
+        lambda _paths, ns, resource, **_kwargs: rollouts.append((ns, resource)),
+    )
+    monkeypatch.setattr(
+        lab_deploy, "run_cmd", lambda cmd, **_kwargs: run_cmds.append(list(cmd)) or _proc(0)
+    )
+    monkeypatch.setattr(
+        lab_deploy,
+        "apply_k8s_secret",
+        lambda _kubeconfig, _ctx, _ns, name, _data: secrets_applied.append(name),
+    )
+
+    lab_deploy.deploy_observability(paths, secrets)
+
+    applied = [args[args.index("-f") + 1] for args in kubectl_args if "apply" in args]
+    assert [Path(item).name for item in applied] == [
+        "prometheus.yaml",
+        "kube-state-metrics.yaml",
+        "dashboards.yaml",
+    ]
+    assert all(Path(item).parent == paths.root / "infra/observability" for item in applied)
+    assert ["-n", "monitoring", "rollout", "restart", "deployment/prometheus"] in kubectl_args
+    assert rollouts == [
+        ("monitoring", "deployment/prometheus"),
+        ("monitoring", "deployment/kube-state-metrics"),
+        ("monitoring", "deployment/grafana"),
+    ]
+    assert secrets_applied == ["grafana-admin-auth"]
+    helm_upgrade = next(cmd for cmd in run_cmds if cmd[:3] == ["helm", "upgrade", "--install"])
+    assert helm_upgrade[3] == "grafana"
+    assert "grafana/grafana" in helm_upgrade
+
+
+def _install_observability_fakes(
+    monkeypatch: pytest.MonkeyPatch,
+    dashboard_uids: list[str],
+    *,
+    node_ready_value: str = "1",
+) -> tuple[list[str], list[str]]:
+    queries: list[str] = []
+    client_paths: list[str] = []
+
+    def fake_get(
+        url: str, params: dict[str, str] | None = None, **_kwargs: object
+    ) -> _FakeResponse:
+        if url.endswith("/api/v1/query"):
+            assert params is not None
+            query = params["query"]
+            queries.append(query)
+            if query == "cnpj_pipeline_mart_estabelecimentos":
+                return _FakeResponse(_query_payload("1750"))
+            if query == "airflow_dagbag_size":
+                return _FakeResponse(_query_payload("4"))
+            if 'kube_node_status_condition{condition="Ready",status="true"}' in query:
+                return _FakeResponse(_query_payload(node_ready_value))
+            raise AssertionError(f"unexpected PromQL: {query}")
+        if url.endswith("/api/v1/alerts"):
+            return _FakeResponse(
+                {
+                    "data": {
+                        "alerts": [
+                            {"state": "pending", "labels": {"alertname": "OutraAlerta"}},
+                            {
+                                "state": "firing",
+                                "labels": {"alertname": "CnpjMartEstabelecimentosAtivos"},
+                            },
+                        ]
+                    }
+                }
+            )
+        raise AssertionError(f"unexpected Prometheus URL: {url}")
+
+    class _FakeClient:
+        def __init__(self, *_args: object, auth: tuple[str, str] | None = None, **_kwargs: object):
+            assert auth == ("admin", "s3cr3t-pw")
+
+        def __enter__(self) -> _FakeClient:
+            return self
+
+        def __exit__(self, *_exc: object) -> bool:
+            return False
+
+        def get(
+            self, url: str, params: dict[str, str] | None = None, **_kwargs: object
+        ) -> _FakeResponse:
+            client_paths.append(url)
+            if url.endswith("/api/health"):
+                return _FakeResponse({}, status_code=200)
+            if url.endswith("/api/datasources/uid/prometheus"):
+                return _FakeResponse({"type": "prometheus", "uid": "prometheus"})
+            if url.endswith("/api/search"):
+                assert params == {"type": "dash-db"}
+                return _FakeResponse([{"uid": uid} for uid in dashboard_uids])
+            raise AssertionError(f"unexpected Grafana URL: {url}")
+
+    monkeypatch.setattr(lab_smoke.httpx, "get", fake_get)
+    monkeypatch.setattr(lab_smoke.httpx, "Client", _FakeClient)
+    monkeypatch.setattr(lab_smoke.time, "sleep", lambda _s: None)
+    return queries, client_paths
+
+
+def _write_grafana_password(paths: LabPaths) -> None:
+    paths.secrets_dir.mkdir(parents=True, exist_ok=True)
+    paths.secrets_dir.chmod(0o700)
+    (paths.secrets_dir / "grafana-admin-password").write_text("s3cr3t-pw\n", encoding="utf-8")
+
+
+def test_smoke_observability_checks_three_metrics_three_dashboards_and_alert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    _write_grafana_password(paths)
+    queries, client_paths = _install_observability_fakes(
+        monkeypatch, ["cnpj-demo", "airflow-health", "kubernetes-health"]
+    )
+
+    summary = smoke_observability(paths)
+
+    assert set(queries) == {
+        "cnpj_pipeline_mart_estabelecimentos",
+        "airflow_dagbag_size",
+        'sum(kube_node_status_condition{condition="Ready",status="true"})',
+    }
+    assert "/api/health" in " ".join(client_paths)
+    assert any(path.endswith("/api/datasources/uid/prometheus") for path in client_paths)
+    assert any(path.endswith("/api/search") for path in client_paths)
+    assert "cnpj-demo, airflow-health, kubernetes-health" in summary
+    assert "CnpjMartEstabelecimentosAtivos" in summary
+    log_text = paths.alerts_log.read_text(encoding="utf-8")
+    assert "CnpjMartEstabelecimentosAtivos" in log_text
+    assert "value=1750.0" in log_text
+    assert "s3cr3t-pw" not in log_text
+
+
+def test_smoke_observability_fails_when_kubernetes_health_dashboard_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    _write_grafana_password(paths)
+    _install_observability_fakes(monkeypatch, ["cnpj-demo", "airflow-health"])
+
+    with pytest.raises(LabError, match="kubernetes-health"):
+        smoke_observability(paths)
+    assert not paths.alerts_log.exists()
+
+
+def test_smoke_observability_fails_when_health_metric_stays_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    _write_grafana_password(paths)
+    _install_observability_fakes(
+        monkeypatch, ["cnpj-demo", "airflow-health", "kubernetes-health"], node_ready_value="0"
+    )
+    ticks = iter(range(0, 1000, 10))
+    monkeypatch.setattr(lab_smoke.time, "monotonic", lambda: float(next(ticks, 10_000)))
+
+    with pytest.raises(LabError, match="kube_node_status_condition"):
+        smoke_observability(paths)

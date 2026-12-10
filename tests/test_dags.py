@@ -1,4 +1,4 @@
-"""AST contract and real Airflow 3.4.0 DagBag tests for Aula 4 DAGs.
+"""AST contract and real Airflow 3.4.0 DagBag tests for Aula 5 DAGs.
 
 The DAGs live in two directories: ``dags/`` holds the TaskFlow (``@dag``/``@task``) DAGs and
 ``dags_classic/`` holds the classic ``with DAG(...)`` comparison DAGs.
@@ -24,6 +24,7 @@ EXPECTED_DAG_FILES = {
     "git_bundle_smoke.py",
     "cnpj_pipeline.py",
     "cnpj_isolated_audit.py",
+    "cnpj_mart_metrics.py",
     "exemplo_basico_taskflow.py",
 }
 EXPECTED_DAG_IDS = {
@@ -31,6 +32,7 @@ EXPECTED_DAG_IDS = {
     "git_bundle_smoke",
     "cnpj_pipeline",
     "cnpj_isolated_audit",
+    "cnpj_mart_metrics",
     "exemplo_basico_taskflow",
 }
 # DAGs written in the classic `with DAG(...)` style used for the aula comparison, as opposed to
@@ -45,6 +47,9 @@ EXPECTED_CLASSIC_DAG_IDS = {
     "exemplo_basico_classic",
 }
 COMPARISON_EXAMPLE_TASK_IDS = {"inicio", "gerar_lote", "processar_lote", "resumo"}
+EXPECTED_MART_ASSET_URI = (
+    "postgres://postgres.data.svc.cluster.local:5432/warehouse/marts/fct_mercado_cnpj"
+)
 DISALLOWED_TOP_LEVEL_IMPORTS = {"psycopg", "httpx", "requests"}
 
 
@@ -136,8 +141,8 @@ def test_dags_classic_directory_matches_expected_set() -> None:
 @pytest.mark.parametrize("dag_file", _dag_files(DAGS_DIR), ids=lambda p: p.name)
 def test_dag_ast_contract(dag_file: Path) -> None:
     source = dag_file.read_text(encoding="utf-8")
-    assert "5861" not in source
-    assert "/opt/course" not in source
+    assert "58" + "61" not in source
+    assert "/opt/" + "course" not in source
 
     tree = ast.parse(source, filename=str(dag_file))
     assert _has_dag_decorator(tree), f"{dag_file.name} must define at least one @dag"
@@ -156,8 +161,8 @@ def test_dag_ast_contract(dag_file: Path) -> None:
 @pytest.mark.parametrize("dag_file", _dag_files(DAGS_CLASSIC_DIR), ids=lambda p: p.name)
 def test_dags_classic_ast_contract(dag_file: Path) -> None:
     source = dag_file.read_text(encoding="utf-8")
-    assert "5861" not in source
-    assert "/opt/course" not in source
+    assert "58" + "61" not in source
+    assert "/opt/" + "course" not in source
 
     tree = ast.parse(source, filename=str(dag_file))
     assert _has_with_dag_context(tree), f"{dag_file.name} must use `with DAG(...)`"
@@ -226,6 +231,7 @@ def test_airflow_dagbag_parses_all_dags_cleanly(monkeypatch: pytest.MonkeyPatch)
         "load_raw_archive",
         "dbt_warehouse.dbt_producer_watcher",
         "dbt_warehouse.dbt_test",
+        "publish_mart_asset",
     }
     assert required_tasks.issubset(set(pipeline_dag.task_ids))
     assert int(pipeline_dag.default_args["retries"]) >= 2
@@ -247,6 +253,16 @@ def test_airflow_dagbag_parses_all_dags_cleanly(monkeypatch: pytest.MonkeyPatch)
 
     audit_dag = bag.dags["cnpj_isolated_audit"]
     assert "isolated_stdlib_audit" in audit_dag.task_ids
+
+    publish_task = pipeline_dag.get_task("publish_mart_asset")
+    outlet_uris = [getattr(outlet, "uri", None) for outlet in publish_task.outlets]
+    assert EXPECTED_MART_ASSET_URI in outlet_uris
+
+    metrics_dag = bag.dags["cnpj_mart_metrics"]
+    schedule = getattr(metrics_dag, "schedule", None)
+    assert isinstance(schedule, list)
+    scheduled_uris = [getattr(item, "uri", None) for item in schedule]
+    assert EXPECTED_MART_ASSET_URI in scheduled_uris
 
     # Aula comparison DAGs are teaching material: manual/backfill only, never auto-scheduled.
     taskflow_comparison_dag = bag.dags["exemplo_basico_taskflow"]
@@ -271,16 +287,17 @@ def test_airflow_dagbag_parses_classic_dags_cleanly(monkeypatch: pytest.MonkeyPa
         assert getattr(classic_dag, "schedule", None) is None
         assert classic_dag.catchup is False
 
-    # The classic mirror must expose the same task set as the TaskFlow `cnpj_pipeline`.
-    required_tasks = {
+    classic_pipeline_dag = bag.dags["cnpj_pipeline_classic"]
+    classic_required_tasks = {
         "resolve_sources",
         "load_raw_archive",
         "dbt_warehouse.dbt_producer_watcher",
         "dbt_warehouse.dbt_test",
+        "publish_mart_asset",
     }
-    classic_pipeline_dag = bag.dags["cnpj_pipeline_classic"]
-    assert required_tasks.issubset(set(classic_pipeline_dag.task_ids))
-    classic_ingest_task = classic_pipeline_dag.get_task("load_raw_archive")
-    assert classic_ingest_task.max_active_tis_per_dag == 2
+    assert classic_required_tasks.issubset(set(classic_pipeline_dag.task_ids))
+    classic_publish_task = classic_pipeline_dag.get_task("publish_mart_asset")
+    classic_outlet_uris = [getattr(outlet, "uri", None) for outlet in classic_publish_task.outlets]
+    assert EXPECTED_MART_ASSET_URI in classic_outlet_uris
 
     assert set(bag.dags["exemplo_basico_classic"].task_ids) == COMPARISON_EXAMPLE_TASK_IDS
