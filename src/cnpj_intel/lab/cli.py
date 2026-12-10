@@ -1,4 +1,4 @@
-"""Typer CLI entrypoint for cnpj-lab (Aula 5)."""
+"""Typer CLI entrypoint for cnpj-lab."""
 
 from __future__ import annotations
 
@@ -33,7 +33,10 @@ from cnpj_intel.lab.smoke import SmokeTarget, run_native_backfill, run_smoke
 
 app = typer.Typer(
     name="cnpj-lab",
-    help="CLI local portável (Linux + WSL2) para k3d, Postgres, Airflow, observabilidade e Argo.",
+    help=(
+        "CLI local portável (Linux + WSL2) para k3d, Postgres, Airflow, "
+        "KEDA, observabilidade e Argo."
+    ),
     no_args_is_help=True,
 )
 
@@ -68,8 +71,8 @@ def up(
         typer.Option(
             "--modules",
             help=(
-                "Módulos a subir: core ou lista separada por vírgula "
-                "(warehouse,airflow,fundamentals,observability,argo)."
+                "Módulos a subir: core, all ou lista separada por vírgula "
+                "(warehouse,airflow,fundamentals,keda,observability,argo)."
             ),
         ),
     ] = "core",
@@ -144,9 +147,12 @@ def smoke(
         SmokeTarget,
         typer.Option(
             "--target",
-            help="Alvo do smoke: warehouse, airflow, pipeline, backfill ou observability.",
+            help=(
+                "Alvo do smoke: all, warehouse, airflow, pipeline, backfill, "
+                "keda, observability ou argo."
+            ),
         ),
-    ] = "pipeline",
+    ] = "all",
 ) -> None:
     """Executar verificações funcionais ponta a ponta no cluster local."""
     paths = LabPaths.from_root()

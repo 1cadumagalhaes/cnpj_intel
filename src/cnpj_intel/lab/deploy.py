@@ -1,4 +1,4 @@
-"""Module deployments for Aula 5 (warehouse, airflow, fundamentals, observability, argo)."""
+"""Module deployments (warehouse, airflow, fundamentals, keda, observability, argo)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,9 @@ from cnpj_intel.lab.config import (
     ARGOCD_SHA256,
     ARGOCD_VERSION,
     GRAFANA_CHART_VERSION,
+    KEDA_CHART_VERSION,
     KUBE_CONTEXT,
+    WORKFLOWS_VERSION,
     LabError,
     LabPaths,
     assert_no_symlinks,
@@ -35,6 +37,7 @@ VALID_MODULES: tuple[str, ...] = (
     "warehouse",
     "airflow",
     "fundamentals",
+    "keda",
     "observability",
     "argo",
 )
@@ -199,6 +202,68 @@ def deploy_fundamentals(paths: LabPaths, secrets: Mapping[str, str]) -> None:
     )
 
 
+def deploy_keda(paths: LabPaths, secrets: Mapping[str, str]) -> None:
+    """Install KEDA 2.17.2 and apply PostgreSQL scaler workloads in `cnpj-intel`."""
+    _ensure_namespace(
+        paths,
+        "cnpj-intel",
+        extra_labels={"pod-security.kubernetes.io/enforce": "restricted"},
+    )
+    helm_env = _helm_env(paths)
+    try:
+        run_cmd(
+            [
+                "helm",
+                "repo",
+                "add",
+                "kedacore",
+                "https://kedacore.github.io/charts",
+                "--force-update",
+            ],
+            env=helm_env,
+            timeout=120,
+        )
+        run_cmd(
+            [
+                "helm",
+                "upgrade",
+                "--install",
+                "keda",
+                "kedacore/keda",
+                "--version",
+                KEDA_CHART_VERSION,
+                "--namespace",
+                "keda",
+                "--create-namespace",
+                "--kubeconfig",
+                str(paths.kubeconfig),
+                "--kube-context",
+                KUBE_CONTEXT,
+                "--values",
+                str(paths.root / "infra/keda/values.yaml"),
+                "--hide-notes",
+                "--wait",
+                "--timeout",
+                "5m",
+            ],
+            env=helm_env,
+            capture=False,
+            timeout=360,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise _cmd_err(exc, "helm upgrade keda") from exc
+
+    _rollout_status(paths, "keda", "deployment/keda-operator")
+    apply_k8s_secret(
+        paths.kubeconfig,
+        KUBE_CONTEXT,
+        "cnpj-intel",
+        "keda-queue-db",
+        {"password": secrets["keda-db-password"]},
+    )
+    _kubectl(paths, ["apply", "-f", str(paths.root / "infra/keda/workloads.yaml")])
+
+
 def deploy_observability(paths: LabPaths, secrets: Mapping[str, str]) -> None:
     """Deploy Prometheus, kube-state-metrics, dashboards, and Grafana 8.11.3."""
     for manifest in ("prometheus.yaml", "kube-state-metrics.yaml", "dashboards.yaml"):
@@ -293,17 +358,41 @@ def _fetch_argocd_manifest(paths: LabPaths) -> Path:
 
 
 def deploy_argo(paths: LabPaths) -> None:
-    """Install Argo CD v3.6.4 in `argocd` and apply the demo namespace manifest."""
+    """Install Argo CD v3.6.4 and Argo Workflows v4.1.7 in `argocd` and `argo` namespaces."""
     assert_safe_local_tree(paths, paths.argo_cache)
     paths.argo_cache.mkdir(parents=True, exist_ok=True)
 
     argocd_manifest = _fetch_argocd_manifest(paths)
+    workflows_manifest = paths.argo_cache / f"workflows-{WORKFLOWS_VERSION}-namespace-install.yaml"
+    assert_no_symlinks(workflows_manifest)
+
+    rendered = _kubectl(
+        paths, ["kustomize", str(paths.root / "infra/argo/workflows-install")], timeout=120
+    ).stdout
+    workflows_manifest.write_text(rendered, encoding="utf-8")
+
     _ensure_namespace(paths, "argocd")
+    _ensure_namespace(paths, "argo")
     _kubectl(
         paths,
         ["apply", "--server-side", "--force-conflicts", "-n", "argocd", "-f", str(argocd_manifest)],
         timeout=180,
     )
+    _kubectl(
+        paths,
+        [
+            "apply",
+            "--server-side",
+            "--force-conflicts",
+            "-n",
+            "argo",
+            "-f",
+            str(workflows_manifest),
+        ],
+        timeout=180,
+    )
+    _kubectl(paths, ["apply", "-f", str(paths.root / "infra/argo/executor-rbac.yaml")])
+
     _kubectl(
         paths,
         [
@@ -318,11 +407,15 @@ def deploy_argo(paths: LabPaths) -> None:
         timeout=310,
     )
     _rollout_status(paths, "argocd", "statefulset/argocd-application-controller")
-    _kubectl(paths, ["apply", "-f", str(paths.root / "infra/argo/demo/namespace.yaml")])
+    _kubectl(
+        paths,
+        ["wait", "--for=condition=Available", "deployment", "--all", "-n", "argo", "--timeout=5m"],
+        timeout=310,
+    )
 
 
 def resolve_modules(raw_modules: str | Sequence[str]) -> list[str]:
-    """Expand 'core' alias and return selected modules in dependency order."""
+    """Expand 'core'/'all' aliases and return selected modules in dependency order."""
     if isinstance(raw_modules, str):
         requested = [item.strip().lower() for item in raw_modules.split(",") if item.strip()]
     else:
@@ -335,11 +428,13 @@ def resolve_modules(raw_modules: str | Sequence[str]) -> list[str]:
     for mod in requested:
         if mod == "core":
             expanded.update(CORE_MODULES)
+        elif mod == "all":
+            expanded.update(VALID_MODULES)
         elif mod in VALID_MODULES:
             expanded.add(mod)
         else:
             raise LabError(
-                f"Unknown module {mod!r}; valid modules: core, {', '.join(VALID_MODULES)}"
+                f"Unknown module {mod!r}; valid modules: core, all, {', '.join(VALID_MODULES)}"
             )
     return [mod for mod in VALID_MODULES if mod in expanded]
 
@@ -405,6 +500,8 @@ def deploy_modules(
             deploy_airflow(paths, secrets, image_tag, git_bundle=git_bundle)
         elif module == "fundamentals":
             deploy_fundamentals(paths, secrets)
+        elif module == "keda":
+            deploy_keda(paths, secrets)
         elif module == "observability":
             deploy_observability(paths, secrets)
         elif module == "argo":
