@@ -1,0 +1,41 @@
+# KEDA 2.17.2 Helm values with pinned OCI digests and local resource budgets.
+image:
+  keda:
+    registry: ghcr.io
+    repository: kedacore/keda
+    tag: "2.17.2@sha256:72dc058e478d7743a20f6f2f3af76a67d80b6f748a656a32d42a0ce560cc75c7"
+  metricsApiServer:
+    registry: ghcr.io
+    repository: kedacore/keda-metrics-apiserver
+    tag: "2.17.2@sha256:f312f50ddc578ef1629c5a69adeb8672b44c9914383d1eea940245d3f5d18a85"
+  webhooks:
+    registry: ghcr.io
+    repository: kedacore/keda-admission-webhooks
+    tag: "2.17.2@sha256:c8227c6edb4d9926f7ed366bc8f383e9e461c6dd58d708e97539ad9393caffa8"
+  pullPolicy: IfNotPresent
+
+additionalLabels:
+  app.kubernetes.io/owner: cnpj-intel
+
+resources:
+  operator:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: null
+      memory: 512Mi
+  metricServer:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: null
+      memory: 256Mi
+  webhooks:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: null
+      memory: 256Mi

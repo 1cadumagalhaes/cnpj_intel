@@ -1,0 +1,159 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keda-signal-worker
+  namespace: cnpj-intel
+  labels:
+    app.kubernetes.io/name: keda-signal-worker
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+spec:
+  replicas: 0
+  minReadySeconds: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: keda-signal-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: keda-signal-worker
+        app.kubernetes.io/part-of: cnpj-intel
+        app.kubernetes.io/owner: cnpj-intel
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
+          env:
+            - name: PGHOST
+              value: postgres.data.svc.cluster.local
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              value: keda_queue
+            - name: PGUSER
+              value: keda
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: keda-queue-db
+                  key: password
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          command: ["sh", "-ec"]
+          args:
+            - |
+              PGPASSWORD="$(printf '%s' "$PGPASSWORD")"; export PGPASSWORD
+              touch /tmp/healthy
+              while :; do
+                touch /tmp/healthy
+                job="$(psql -X -qAt -v ON_ERROR_STOP=1 -c "WITH candidate AS (SELECT id FROM validation_jobs WHERE state = 'queued' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE validation_jobs j SET state = 'running', consumer_name = '$POD_NAME', started_at = now() FROM candidate WHERE j.id = candidate.id RETURNING j.id || '|' || j.archive_name || '|' || j.payload_bytes")"
+                if [ -z "$job" ]; then sleep 2; continue; fi
+                IFS='|' read -r job_id archive_name payload_bytes <<EOF
+              $job
+              EOF
+                # Bounded deterministic metadata checksum, not validation of ZIP contents.
+                checksum="$(printf '%s:%s' "$archive_name" "$payload_bytes" | md5sum | cut -d ' ' -f 1)"
+                # Demo processing window is deliberate (32s) for visible 0->2->0 autoscaling.
+                sleep 32
+                psql -X -q -v ON_ERROR_STOP=1 -v id="$job_id" -v checksum="$checksum" \
+                  <<'SQL'
+              UPDATE validation_jobs SET state='done', checksum=:'checksum', finished_at=now()
+                WHERE id=:'id' AND state='running';
+              SQL
+              done
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          readinessProbe:
+            exec:
+              command: ["test", "-f", "/tmp/healthy"]
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command: ["test", "-f", "/tmp/healthy"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+---
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: keda-signal-db-auth
+  namespace: cnpj-intel
+  labels:
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+spec:
+  secretTargetRef:
+    - parameter: password
+      name: keda-queue-db
+      key: password
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: keda-signal-worker
+  namespace: cnpj-intel
+  labels:
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+spec:
+  scaleTargetRef:
+    name: keda-signal-worker
+  pollingInterval: 5
+  cooldownPeriod: 10
+  minReplicaCount: 0
+  maxReplicaCount: 2
+  fallback:
+    failureThreshold: 3
+    replicas: 0
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          # Keep both consumers while the last 32s demo job can still be in flight.
+          stabilizationWindowSeconds: 60
+          policies:
+            - type: Percent
+              value: 100
+              periodSeconds: 15
+  triggers:
+    - type: postgresql
+      metadata:
+        host: postgres.data.svc.cluster.local
+        port: "5432"
+        userName: keda
+        dbName: keda_queue
+        sslmode: disable
+        query: "SELECT COUNT(*) FROM validation_jobs WHERE state IN ('queued', 'running')"
+        targetQueryValue: "1"
+        activationTargetQueryValue: "0"
+      authenticationRef:
+        name: keda-signal-db-auth
