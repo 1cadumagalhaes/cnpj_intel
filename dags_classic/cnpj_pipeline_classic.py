@@ -1,13 +1,13 @@
-"""Classic-format mirror of ``cnpj_pipeline`` for Aula 1: ``with DAG(...)`` + ``PythonOperator``.
+"""Classic-format mirror of ``cnpj_pipeline``: ``with DAG(...)`` + ``PythonOperator``.
 
-Same sequential flow as ``cnpj_pipeline.py`` (descoberta de fontes, ingestão streaming no
-PostgreSQL e transformação Medalhão inicial em SQL sequencial), written without
+Same ingestion plus dbt Fusion/Cosmos flow as ``cnpj_pipeline.py``, written without
 ``@dag``/``@task`` so the aula can compare both authoring styles side by side.
 """
 
 from __future__ import annotations
 
 import os
+import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -15,6 +15,46 @@ from typing import Any, cast
 from airflow.providers.standard.operators.python import PythonOperator
 from airflow.sdk import DAG, Param
 from airflow.sdk.definitions.param import ParamsDict
+from cosmos import (
+    DbtTaskGroup,
+    ExecutionConfig,
+    ExecutionMode,
+    InvocationMode,
+    LoadMode,
+    ProfileConfig,
+    ProjectConfig,
+    RenderConfig,
+    TestBehavior,
+)
+from cosmos.profiles import PostgresUserPasswordProfileMapping
+
+from cnpj_intel.k8s import LIGHT, MEDIUM, dbt_executor_config
+
+
+def _resolve_dbt_dir() -> Path:
+    env_dir = os.getenv("DBT_PROJECT_DIR")
+    if env_dir and Path(env_dir).is_dir():
+        return Path(env_dir)
+    return Path(__file__).resolve().parent.parent / "dbt"
+
+
+def _resolve_dbt_executable() -> str:
+    if env_bin := os.getenv("DBT_EXECUTABLE_PATH"):
+        return env_bin
+    if found := shutil.which("dbt"):
+        return found
+    local_bin = Path.home() / ".local" / "bin" / "dbt"
+    if local_bin.exists():
+        return str(local_bin)
+    return "dbt"
+
+
+DBT_PROJECT_DIR = _resolve_dbt_dir()
+DBT_MANIFEST_PATH = DBT_PROJECT_DIR / "target" / "manifest.json"
+DBT_EXECUTABLE = _resolve_dbt_executable()
+# dbt 2.0 GA still ships the postgres adapter behind this flag; without it
+# `dbt parse` / `dbt ls` fail with InvalidConfig (dbt1005).
+os.environ.setdefault("DBT_ALLOW_EXPERIMENTAL_ADAPTERS", "true")
 
 
 def _resolve_sources(**context: Any) -> dict[str, Any]:
@@ -25,17 +65,16 @@ def _resolve_sources(**context: Any) -> dict[str, Any]:
     if mode_raw not in ("demo", "receita"):
         raise ValueError(f"Unsupported archive mode: {mode_raw!r}")
     mode: ArchiveMode = mode_raw  # type: ignore[assignment]
-    data_root = Path(os.getenv("CNPJ_DATA_ROOT", ".local/cnpj-data")) / mode
+    data_root = Path(os.getenv("CNPJ_DATA_ROOT", "/tmp/cnpj-data")) / mode  # noqa: S108
     archives = discover_archives(data_root, month, mode=mode)
     return {
         "month": month,
         "mode": mode,
-        "data_root": str(data_root),
         "archives": archives,
     }
 
 
-def _load_raw_archives(**context: Any) -> dict[str, Any]:
+def _load_raw_archive(**context: Any) -> dict[str, Any]:
     from cnpj_intel.db import build_warehouse_dsn
     from cnpj_intel.ingest import load_archive
     from cnpj_intel.sources import ArchiveMode
@@ -48,7 +87,7 @@ def _load_raw_archives(**context: Any) -> dict[str, Any]:
     if mode_raw not in ("demo", "receita"):
         raise ValueError(f"Unsupported archive mode: {mode_raw!r}")
     mode: ArchiveMode = mode_raw  # type: ignore[assignment]
-    data_root = Path(str(source_plan["data_root"]))
+    data_root = Path(os.getenv("CNPJ_DATA_ROOT", "/tmp/cnpj-data")) / mode  # noqa: S108
     dsn = build_warehouse_dsn()
 
     results = [
@@ -62,70 +101,12 @@ def _load_raw_archives(**context: Any) -> dict[str, Any]:
     }
 
 
-def _build_silver(**context: Any) -> dict[str, Any]:
-    """Valida a camada raw e prepara a camada silver (evolui para dbt Fusion na Aula 3)."""
-    from cnpj_intel.db import build_warehouse_dsn, fetch_ingestion_status, open_connection
-
-    ingest_summary = context["ti"].xcom_pull(task_ids="load_raw_archives")
-    if not isinstance(ingest_summary, dict):
-        raise ValueError(f"Resumo de ingestão inesperado recebido via XCom: {ingest_summary!r}")
-    month = str(ingest_summary["month"])
-    with open_connection(build_warehouse_dsn()) as conn:
-        runs = fetch_ingestion_status(conn, month=month)
-    return {
-        "month": month,
-        "layer": "silver",
-        "ingestion_runs": len(runs),
-        "total_rows": sum(int(run["rows"]) for run in runs),
-    }
-
-
-def _build_gold(**context: Any) -> dict[str, Any]:
-    """Consolida métricas intermediárias (evolui para dbt intermediate na Aula 3)."""
-    from cnpj_intel.db import build_warehouse_dsn, open_connection
-
-    silver_summary = context["ti"].xcom_pull(task_ids="build_silver")
-    if not isinstance(silver_summary, dict):
-        raise ValueError(f"Resumo silver inesperado recebido via XCom: {silver_summary!r}")
-    month = str(silver_summary["month"])
-    with open_connection(build_warehouse_dsn()) as conn, conn.cursor() as cur:
-        cur.execute(
-            "SELECT COUNT(*)::bigint FROM raw.estabelecimentos WHERE compet_month = %s",
-            (month,),
-        )
-        row = cur.fetchone()
-    return {
-        "month": month,
-        "layer": "gold",
-        "estabelecimentos": int(row[0]) if row is not None else 0,
-    }
-
-
-def _build_mart(**context: Any) -> dict[str, Any]:
-    """Finaliza a camada mart do CNPJ Intel (evolui para dbt marts + Asset nas Aulas 3-5)."""
-    from cnpj_intel.db import build_warehouse_dsn, open_connection
-
-    gold_summary = context["ti"].xcom_pull(task_ids="build_gold")
-    if not isinstance(gold_summary, dict):
-        raise ValueError(f"Resumo gold inesperado recebido via XCom: {gold_summary!r}")
-    month = str(gold_summary["month"])
-    with open_connection(build_warehouse_dsn()) as conn, conn.cursor() as cur:
-        cur.execute(
-            "SELECT COUNT(DISTINCT cnpj_basico)::bigint FROM raw.empresas WHERE compet_month = %s",
-            (month,),
-        )
-        row = cur.fetchone()
-    return {
-        "month": month,
-        "layer": "mart",
-        "estabelecimentos": int(gold_summary["estabelecimentos"]),
-        "empresas_distintas": int(row[0]) if row is not None else 0,
-    }
-
-
 with DAG(
     dag_id="cnpj_pipeline_classic",
-    description="Pipeline sequencial inicial Receita CNPJ -> PostgreSQL (estilo clássico).",
+    description=(
+        "Ingest Receita CNPJ archives into PostgreSQL and build dbt Fusion marts via Cosmos "
+        "(classic operator style, no TaskFlow)."
+    ),
     start_date=datetime(2025, 1, 1, tzinfo=UTC),
     schedule=None,
     catchup=False,
@@ -142,31 +123,53 @@ with DAG(
             "mode": Param("demo", enum=["demo", "receita"]),
         },
     ),
-    tags=["cnpj", "classic", "comparacao", "aula-01"],
+    tags=["cnpj", "dbt-fusion", "cosmos", "kubernetes", "classic", "comparacao"],
 ) as dag:
     resolve_sources = PythonOperator(
         task_id="resolve_sources",
         python_callable=_resolve_sources,
+        executor_config=LIGHT,
     )
 
-    load_raw_archives = PythonOperator(
-        task_id="load_raw_archives",
-        python_callable=_load_raw_archives,
+    load_raw_archive = PythonOperator(
+        task_id="load_raw_archive",
+        python_callable=_load_raw_archive,
+        executor_config=MEDIUM,
     )
 
-    build_silver = PythonOperator(
-        task_id="build_silver",
-        python_callable=_build_silver,
+    has_manifest = DBT_MANIFEST_PATH.exists()
+    execution_config = ExecutionConfig(
+        execution_mode=ExecutionMode.LOCAL,
+        invocation_mode=InvocationMode.SUBPROCESS,
+        dbt_executable_path=DBT_EXECUTABLE,
+    )
+    dbt_warehouse = DbtTaskGroup(
+        group_id="dbt_warehouse",
+        project_config=ProjectConfig(
+            dbt_project_path=DBT_PROJECT_DIR,
+            manifest_path=DBT_MANIFEST_PATH if has_manifest else None,
+            project_name="cnpj_warehouse",
+            install_dbt_deps=False,
+        ),
+        profile_config=ProfileConfig(
+            profile_name="cnpj_warehouse",
+            target_name="local",
+            profile_mapping=PostgresUserPasswordProfileMapping(
+                conn_id="warehouse_postgres",
+                profile_args={"schema": "marts", "threads": 4},
+            ),
+        ),
+        render_config=RenderConfig(
+            load_method=LoadMode.DBT_MANIFEST if has_manifest else LoadMode.DBT_LS,
+            invocation_mode=InvocationMode.SUBPROCESS,
+            dbt_executable_path=DBT_EXECUTABLE,
+            test_behavior=TestBehavior.AFTER_ALL,
+            emit_datasets=False,
+        ),
+        execution_config=execution_config,
+        operator_args={
+            "executor_config": dbt_executor_config(execution_config),
+        },
     )
 
-    build_gold = PythonOperator(
-        task_id="build_gold",
-        python_callable=_build_gold,
-    )
-
-    build_mart = PythonOperator(
-        task_id="build_mart",
-        python_callable=_build_mart,
-    )
-
-    resolve_sources >> load_raw_archives >> build_silver >> build_gold >> build_mart
+    resolve_sources >> load_raw_archive >> dbt_warehouse
