@@ -1,0 +1,61 @@
+# Placeholders __DAGS_PATH__, __GIT_ORIGIN_PATH__, and __REPO_ID__ are rendered by cnpj-lab.
+apiVersion: k3d.io/v1alpha5
+kind: Simple
+metadata:
+  name: cnpj-intel
+servers: 1
+agents: 1
+image: rancher/k3s:v1.37.3-k3s1@sha256:80bfd663457d6bab8f12c97a6023bd681ceca2a3e9de8279e995665a33a2b956
+ports:
+  - port: 127.0.0.1:18080:8080
+    nodeFilters:
+      - loadbalancer
+  - port: 127.0.0.1:18081:8081
+    nodeFilters:
+      - loadbalancer
+  - port: 127.0.0.1:13000:3000
+    nodeFilters:
+      - loadbalancer
+  - port: 127.0.0.1:19090:9090
+    nodeFilters:
+      - loadbalancer
+volumes:
+  - volume: __DAGS_PATH__:/var/lib/cnpj-dags
+    nodeFilters:
+      - server:0
+      - agent:*
+  - volume: __GIT_ORIGIN_PATH__:/var/lib/cnpj-git
+    nodeFilters:
+      - server:0
+      - agent:*
+registries:
+  create:
+    name: k3d-cnpj-registry.localhost
+    host: "127.0.0.1"
+    hostPort: "5111"
+  config: |
+    mirrors:
+      "k3d-cnpj-registry.localhost:5111":
+        endpoint:
+          - http://k3d-cnpj-registry.localhost:5000
+      "localhost:5111":
+        endpoint:
+          - http://k3d-cnpj-registry.localhost:5000
+options:
+  k3s:
+    extraArgs:
+      - arg: --disable=traefik
+        nodeFilters:
+          - server:*
+    nodeLabels:
+      - label: cnpj-intel.lab/managed=true
+        nodeFilters:
+          - server:*
+          - agent:*
+  runtime:
+    labels:
+      - label: cnpj-intel.lab/repo=__REPO_ID__
+        nodeFilters:
+          - server:*
+          - agent:*
+          - loadbalancer
