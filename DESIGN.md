@@ -24,7 +24,7 @@
 | **Banco unificado** | **PostgreSQL 17.6-alpine** único no namespace `data` (`postgres.data.svc.cluster.local:5432`) | Substitui Postgres interno do Airflow + Postgres do KEDA + DuckDB. Uma única instância hospeda **3 bancos e roles isolados**: `airflow` (metastore), `warehouse` (camadas `raw`, `staging`, `intermediate`, `marts`, `dbt_test__audit`) e `keda_queue` (`validation_jobs`). Economiza RAM no laptop e ensina separação lógica real. |
 | **Interface SQL** | **`WhoDB` 0.142.0** (Go, namespace `data`, `http://127.0.0.1:18081`) | Interface web moderna e leve (PSS `restricted`), já pré-configurada via Secret (`WHODB_POSTGRES`) com os perfis `warehouse`, `airflow` e `keda_queue` para rodar `SELECT`s ao vivo em aula. |
 | **Ingestão Python** | **`cnpj_intel`** (`psycopg` `COPY FROM STDIN` + `httpx` + `Typer`) | DuckDB removido. Cada archive ZIP é validado em streaming (ZIP único sem path traversal, tamanho + CRC-32, `CsvParseError` sem vazar PII) e gravado em `raw.*` de forma atômica e idempotente (`TEMP TABLE` + `COPY` + `DELETE`/`INSERT` por `(compet_month, source_file)` + `pg_advisory_xact_lock` no DDL). |
-| **Transformação SQL** | **dbt Fusion `2.0.0-preview.175`** (binário Rust `/usr/local/bin/dbt`, **não** `dbt-core` Python) | Instalado em build multi-stage no `Dockerfile` junto com `uv`. `+static_analysis: strict` + `+store_failures: true`, 9 modelos (`5 stg` → `2 int` → `2 marts`), 42 testes (schema + 3 singulares de reconciliação), particionados por `compet_month`. |
+| **Transformação SQL** | **dbt Fusion `2.0.18`** (GA; binário Rust `/usr/local/bin/dbt`, **não** `dbt-core` Python) | Instalado em build multi-stage no `Dockerfile` junto com `uv`. `+static_analysis: strict` + `+store_failures: true`, 9 modelos (`5 stg` → `2 int` → `2 marts`), 42 testes (schema + 3 singulares de reconciliação), particionados por `compet_month`. |
 | **Orquestração** | **Apache Airflow `3.4.0` (`slim`)** + Helm Chart `1.22.0` + `KubernetesExecutor` + `SimpleAuthManager` | `airflow-api-server`, `scheduler`, `dag-processor`, `triggerer` e `statsd` enxutos (~1,25 GiB requests). Credenciais em `airflow-admin-auth` Secret copiado para `emptyDir` gravável (`chmod 600`). |
 | **dbt no Airflow** | **Astronomer Cosmos `1.16.0`** em **`ExecutionMode.WATCHER`** (`InvocationMode.SUBPROCESS`) | Um único pod produtor (`MEDIUM`: 250m/512Mi) executa `dbt build` com `--log-format json`; cada modelo aparece como task individual (`DbtRunWatcherOperator`, `LIGHT`: 100m/256Mi, sensores deferrable no Triggerer) + `dbt_test` ao final. Evita explosão de 15 pods pesados em paralelo sem perder observabilidade por modelo na UI. |
 | **Autoria de DAGs** | **100% Task SDK decorators** (`@dag`, `@task`, `@task.kubernetes`, `Asset`, `Param`) | Zero `with DAG(...)`, zero `sys.path.insert`. Perfis K8s centralizados em `src/cnpj_intel/k8s.py` (`LIGHT`, `MEDIUM`, `HEAVY` + `dbt_executor_config`). |
@@ -50,7 +50,7 @@
 ## 4. Mapa de Arquivos e Comandos
 
 ```text
-├── Dockerfile                       # Multi-stage: uv 0.13.0 + dbt-fusion 2.0.0-preview.175 + airflow:slim-3.4.0
+├── Dockerfile                       # Multi-stage: uv 0.13.0 + dbt 2.0.18 + airflow:slim-3.4.0
 ├── Makefile                         # Targets finos: setup, lint, fmt, typecheck, test, lock, check, lab-preflight, lab-up, lab-down, lab-smoke, lab-status, lab-sync-dags
 ├── pyproject.toml & uv.lock         # Deps Python 3.13 + Ruff (AIR3) + ty + pytest
 ├── .github/workflows/ci.yml         # CI: make check + dbt parse + helm template/kubeconform + docker build

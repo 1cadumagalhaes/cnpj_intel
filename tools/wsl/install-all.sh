@@ -179,7 +179,7 @@ run_checks() {
   check_tool kubeconform optional v0.6.7 -v
   check_tool uv optional any --version
   check_tool python3.13 optional 3.13 --version
-  check_tool dbt optional 'dbt-fusion 2.0.0-preview.175' --version
+  check_tool dbt optional 'dbt 2.0.18' --version
   check_docker
   check_inotify
   printf 'Summary: %d ok, %d warn, %d miss\n' "$OK_COUNT" "$WARN_COUNT" "$MISS_COUNT"

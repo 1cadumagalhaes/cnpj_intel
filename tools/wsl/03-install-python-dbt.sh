@@ -8,7 +8,7 @@ LOCAL_BIN="$HOME/.local/bin"
 UV_BIN="$LOCAL_BIN/uv"
 DBT_BIN="$LOCAL_BIN/dbt"
 PYTHON_VERSION='3.13'
-DBT_FUSION_VERSION='2.0.0-preview.175'
+DBT_FUSION_VERSION='2.0.18'
 FORCE=0
 
 log() { printf '\033[1;34m%s\033[0m %s\n' "$LOG_TAG" "$*"; }
@@ -55,7 +55,7 @@ install_python() {
 }
 
 install_dbt_fusion() {
-  local expected="dbt-fusion ${DBT_FUSION_VERSION}"
+  local expected="dbt ${DBT_FUSION_VERSION}"
   local current=''
   if [[ -x "$DBT_BIN" ]]; then
     current="$("$DBT_BIN" --version 2>&1 | sed -n '1p' || true)"

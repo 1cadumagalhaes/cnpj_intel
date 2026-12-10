@@ -44,7 +44,7 @@ Toda a automação local do projeto passa pela CLI Python **`cnpj-lab`** (via `u
 | **`helm`** | Helm v3/v4 | Sim |
 | **`git`** | Git CLI | Sim |
 | **`kubeconform`** | Validação estrita de manifestos Kubernetes (`v0.6.7` no CI) | Opcional |
-| **`dbt` (dbt Fusion)** | **`2.0.0-preview.175`** em `~/.local/bin/dbt` (usado localmente em `dbt parse`) | Opcional |
+| **`dbt` (dbt Fusion)** | **`2.0.18`** (GA) em `~/.local/bin/dbt` (usado localmente em `dbt parse`; exige `DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true`) | Opcional |
 
 ### Passo 1 — Configurar o sistema operacional e instalar binários
 
@@ -55,11 +55,12 @@ Toda a automação local do projeto passa pela CLI Python **`cnpj-lab`** (via `u
    ```bash
    curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.9.0 bash
    ```
-3. (Opcional) Instale o **dbt Fusion `2.0.0-preview.175`** em `~/.local/bin/dbt`:
+3. (Opcional) Instale o **dbt Fusion `2.0.18`** (GA) em `~/.local/bin/dbt`:
    ```bash
-   curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh | bash -s -- --update --version 2.0.0-preview.175
+   curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh | bash -s -- --update --version 2.0.18
    export PATH="$HOME/.local/bin:$PATH"
-   dbt --version
+   export DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true
+   dbt --version   # imprime "dbt 2.0.18"
    ```
 4. Ajuste os limites de `inotify` caso o `preflight` aponte `max_user_instances <= 128` (comum ao rodar múltiplos pods no `k3s`):
    ```bash
@@ -90,11 +91,11 @@ Toda a automação local do projeto passa pela CLI Python **`cnpj-lab`** (via `u
 4. **Binários Linux dentro do WSL2 (evite `.exe` do Windows no `$PATH`):**
    - Se você instalou ferramentas no Windows (ex.: `winget install k3d-io.k3d` ou `scoop install k3d`), garanta que dentro do terminal WSL2 os comandos `docker`, `kubectl`, `helm` e `k3d` resolvam para **binários Linux** em `/usr/local/bin` ou `~/.local/bin` antes do `$PATH` herdado do Windows.
    - O comando `cnpj-lab preflight` bloqueia explicitamente qualquer executável terminado em `.exe` via interop do WSL.
-   - Dentro do WSL2, instale os binários Linux (`uv`, `kubectl`, `helm`, `k3d v5.9.0` e opcionalmente `dbt Fusion 2.0.0-preview.175`):
+   - Dentro do WSL2, instale os binários Linux (`uv`, `kubectl`, `helm`, `k3d v5.9.0` e opcionalmente `dbt Fusion 2.0.18`):
      ```bash
      curl -LsSf https://astral.sh/uv/install.sh | sh
      curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.9.0 bash
-     curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh | bash -s -- --update --version 2.0.0-preview.175
+     curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh | bash -s -- --update --version 2.0.18
      ```
 5. **Ajuste de `inotify` no WSL2** (se necessário):
    ```bash
@@ -157,8 +158,8 @@ O pacote `src/cnpj_intel/` implementa duas origens: `demo` (100% offline/determi
 
 O `Dockerfile` combina três estágios para gerar uma imagem enxuta e determinística:
 - **Estágio `uv-bin`:** copia o binário `uv` de `ghcr.io/astral-sh/uv:0.13.0`.
-- **Estágio `dbt-fusion-builder`:** instala o **`dbt-fusion 2.0.0-preview.175`** sobre `python:3.13-slim`.
-- **Imagem final:** parte de `apache/airflow:slim-3.4.0-python3.13`, instala as dependências travadas via `uv export --frozen --no-dev` + `apache-airflow[statsd]==3.4.0`, instala o pacote local `cnpj_intel`, copia o projeto `dbt/` e já pré-compila o `manifest.json` com `dbt parse --project-dir /opt/airflow/dbt --profiles-dir /opt/airflow/dbt`.
+- **Estágio `dbt-fusion-builder`:** instala o **`dbt Fusion 2.0.18`** sobre `python:3.13-slim`.
+- **Imagem final:** parte de `apache/airflow:slim-3.4.0-python3.13`, instala as dependências travadas via `uv export --frozen --no-dev` + `apache-airflow[statsd]==3.4.0`, instala o pacote local `cnpj_intel`, copia o projeto `dbt/` e já pré-compila o `manifest.json` com `DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true dbt parse --project-dir /opt/airflow/dbt --profiles-dir /opt/airflow/dbt`.
 
 Para subir o cluster `k3d`, criar o registry OCI local (`127.0.0.1:5111` no host / `k3d-cnpj-registry.localhost:5000` dentro do k3s), buildar/enviar a imagem e implantar o núcleo (`warehouse` + `airflow`), execute:
 
@@ -306,10 +307,10 @@ Na DAG `cnpj_pipeline`:
 3. Todas as tasks herdam `retries=2`, `retry_delay=20s`, `retry_exponential_backoff=True`, `execution_timeout=30m` e `on_failure_callback=log_dag_failure` (registra apenas `dag_id`, `run_id`, `task_id` e `exception_type`, nunca PII ou segredos).
 4. Já `cnpj_isolated_audit` demonstra o `@task.kubernetes` rodando diretamente na imagem oficial `python:3.13-slim` fora da imagem do Airflow, provando isolamento completo de dependências por tarefa.
 
-### 4.2 dbt Fusion `2.0.0-preview.175` + Astronomer Cosmos (`ExecutionMode.WATCHER`)
+### 4.2 dbt Fusion `2.0.18` + Astronomer Cosmos (`ExecutionMode.WATCHER`)
 
 Em vez de disparar um pod pesado por modelo dbt, `cnpj_pipeline` configura `DbtTaskGroup` com `ExecutionMode.WATCHER` e `InvocationMode.SUBPROCESS`:
-- **1 pod produtor `MEDIUM`** executa `dbt build --log-format json` usando o binário Rust `/usr/local/bin/dbt` (`dbt-fusion 2.0.0-preview.175`) e o `manifest.json` pré-compilado (`LoadMode.DBT_MANIFEST`).
+- **1 pod produtor `MEDIUM`** executa `dbt build --log-format json` usando o binário Rust `/usr/local/bin/dbt` (`dbt 2.0.18`, com `DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true` para o adapter `postgres`) e o `manifest.json` pré-compilado (`LoadMode.DBT_MANIFEST`).
 - **Sensores deferrable `LIGHT`** (roteados via `dbt_executor_config(execution_config)` para o Triggerer) representam individualmente cada um dos **9 modelos** (`5 staging` → `2 intermediate` → `2 marts`) + testes (`TestBehavior.AFTER_ALL`), mantendo observabilidade granular na UI do Airflow sem explodir o uso de RAM.
 - Os **42 testes** do projeto incluem testes de schema (`not_null`, `unique`, `accepted_values`) e 3 testes singulares, como `dbt/tests/assert_mart_reconciles_with_staging.sql` (garante que o total de estabelecimentos em `marts.fct_mercado_cnpj` reconcilia 100% com `staging.stg_estabelecimentos` por `compet_month`), com `+store_failures: true` gravando eventuais violações no schema `dbt_test__audit`.
 
@@ -375,7 +376,7 @@ Em `dags/cnpj_mart_metrics.py`, a DAG `cnpj_mart_metrics` define `schedule=[CNPJ
 O repositório executa três jobs automáticos a cada `push` ou `pull_request` em `main`:
 1. **`python-and-dbt`:**
    - Roda `uv sync --locked --all-groups` e `make check` (`ruff check .`, `ruff format --check .`, `uv run --locked ty check`, `uv run pytest -q` com **`100 passed`**, e `uv lock --check`).
-   - Instala `dbt Fusion 2.0.0-preview.175` e executa `dbt parse --project-dir dbt --profiles-dir dbt`.
+   - Instala `dbt Fusion 2.0.18` (`dbt --version` imprime `dbt 2.0.18`) e executa `dbt parse --project-dir dbt --profiles-dir dbt` com `DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true`.
 2. **`k8s-manifests`:**
    - Renderiza com `helm template` e valida com `kubeconform -strict`:
      - `apache-airflow/airflow` (`1.22.0`) com `infra/airflow/values.yaml` e com o overlay `infra/airflow/values-git-bundle.yaml`;

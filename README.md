@@ -48,7 +48,7 @@ O `Makefile` é fino, só embrulha as CLIs: `setup`, `lint`, `fmt`, `typecheck`,
 
 - **PostgreSQL `17.6-alpine`** único em `postgres.data.svc.cluster.local:5432`, hospedando 3 bancos e roles isolados: `airflow` (metastore), `warehouse` (camadas do dbt) e `keda_queue` (fila de validação).
 - **WhoDB `0.142.0`** como interface SQL no navegador, já pré-configurada via Secret (`WHODB_POSTGRES`) com os três perfis.
-- **dbt Fusion `2.0.0-preview.175`** (binário Rust em `/usr/local/bin/dbt`), com `+static_analysis: strict` e `+store_failures: true`: **9 modelos** (5 staging → 2 intermediate → 2 marts) e **42 testes**.
+- **dbt Fusion `2.0.18`** (GA, binário Rust em `/usr/local/bin/dbt`), com `+static_analysis: strict` e `+store_failures: true`: **9 modelos** (5 staging → 2 intermediate → 2 marts) e **42 testes**.
 
 **Orquestração**
 
