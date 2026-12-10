@@ -10,8 +10,22 @@ from airflow.dag_processing.dagbag import DagBag
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DAGS_DIR = REPO_ROOT / "dags"
-EXPECTED_DAG_FILES = {"cnpj_pipeline.py"}
-EXPECTED_DAG_IDS = {"cnpj_pipeline"}
+EXPECTED_DAG_FILES = {
+    "cnpj_pipeline.py",
+    "cnpj_pipeline_classic.py",
+    "exemplo_basico_classic.py",
+    "exemplo_basico_taskflow.py",
+}
+EXPECTED_DAG_IDS = {
+    "cnpj_pipeline",
+    "cnpj_pipeline_classic",
+    "exemplo_basico_classic",
+    "exemplo_basico_taskflow",
+}
+# DAGs written in the classic `with DAG(...)` style used for the aula comparison, as opposed to
+# the TaskFlow `@dag`/`@task` style every other DAG in this directory uses.
+CLASSIC_COMPARISON_DAG_FILES = {"cnpj_pipeline_classic.py", "exemplo_basico_classic.py"}
+COMPARISON_EXAMPLE_TASK_IDS = {"inicio", "gerar_lote", "processar_lote", "resumo"}
 DISALLOWED_TOP_LEVEL_IMPORTS = {"psycopg", "httpx", "requests"}
 
 
@@ -99,8 +113,12 @@ def test_dags_directory_matches_expected_set() -> None:
 def test_dag_ast_contract(dag_file: Path) -> None:
     source = dag_file.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(dag_file))
-    assert _has_dag_decorator(tree), f"{dag_file.name} must define at least one @dag"
-    assert not _has_with_dag_context(tree), f"{dag_file.name} must not use `with DAG(...)`"
+    if dag_file.name in CLASSIC_COMPARISON_DAG_FILES:
+        assert _has_with_dag_context(tree), f"{dag_file.name} must use `with DAG(...)`"
+        assert not _has_dag_decorator(tree), f"{dag_file.name} must not define any @dag"
+    else:
+        assert _has_dag_decorator(tree), f"{dag_file.name} must define at least one @dag"
+        assert not _has_with_dag_context(tree), f"{dag_file.name} must not use `with DAG(...)`"
     assert not _has_sys_path_insert(tree), f"{dag_file.name} must not call sys.path.insert"
 
     top_imports = _top_level_import_roots(tree)
@@ -139,3 +157,24 @@ def test_airflow_dagbag_parses_all_dags_cleanly(monkeypatch: pytest.MonkeyPatch)
     for upstream_id, downstream_id in zip(expected_order, expected_order[1:], strict=False):
         upstream_task = pipeline_dag.get_task(upstream_id)
         assert downstream_id in upstream_task.downstream_task_ids
+
+    # Aula comparison DAGs are teaching material: manual/backfill only, never auto-scheduled.
+    for comparison_dag_id in (
+        "cnpj_pipeline_classic",
+        "exemplo_basico_classic",
+        "exemplo_basico_taskflow",
+    ):
+        comparison_dag = bag.dags[comparison_dag_id]
+        assert comparison_dag.is_paused_upon_creation is True
+        assert getattr(comparison_dag, "schedule", None) is None
+        assert comparison_dag.catchup is False
+
+    # The classic mirror must expose the very same tasks and linear chain as `cnpj_pipeline`.
+    classic_pipeline_dag = bag.dags["cnpj_pipeline_classic"]
+    assert set(classic_pipeline_dag.task_ids) == set(expected_order)
+    for upstream_id, downstream_id in zip(expected_order, expected_order[1:], strict=False):
+        upstream_task = classic_pipeline_dag.get_task(upstream_id)
+        assert downstream_id in upstream_task.downstream_task_ids
+
+    for example_dag_id in ("exemplo_basico_classic", "exemplo_basico_taskflow"):
+        assert set(bag.dags[example_dag_id].task_ids) == COMPARISON_EXAMPLE_TASK_IDS
