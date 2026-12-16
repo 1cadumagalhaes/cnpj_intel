@@ -67,6 +67,23 @@ def test_check_repo_filesystem(tmp_path: Path) -> None:
     assert check_repo_filesystem(tmp_path, is_wsl2=False).status == "ok"
 
 
+def test_check_binaries_missing_tools_point_to_bootstrap_scripts() -> None:
+    """A missing tool must name the repo bootstrap that installs it."""
+
+    def only_docker(name: str) -> str | None:
+        return "/usr/bin/docker" if name == "docker" else None
+
+    by_name = {item.name: item for item in check_binaries(which_fn=only_docker)}
+
+    for binary in ("k3d", "kubectl", "helm"):
+        assert by_name[f"bin:{binary}"].status == "fail"
+        assert "02-install-k8s-tools.sh" in by_name[f"bin:{binary}"].detail
+    assert "02-install-k8s-tools.sh" not in by_name["bin:docker"].detail
+    assert "02-install-k8s-tools.sh" not in by_name["bin:git"].detail
+    assert "02-install-k8s-tools.sh" in by_name["bin:kubeconform"].detail
+    assert "03-install-python-dbt.sh" in by_name["bin:dbt"].detail
+
+
 def test_check_binaries_wsl_interop_and_optional_tools() -> None:
     def all_linux_with_fusion(name: str) -> str | None:
         return f"/usr/local/bin/{name}"
