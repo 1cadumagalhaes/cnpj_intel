@@ -130,7 +130,7 @@ def down(
     paths = LabPaths.from_root()
     try:
         delete_cluster(paths, force=force)
-        removed_context = remove_default_kubeconfig()
+        removed_context = remove_default_kubeconfig(paths)
         removed_env = remove_env_file(paths)
     except LabError as exc:
         _fail(exc)
@@ -155,7 +155,8 @@ def kubectl_setup() -> None:
 def kubectl_remove() -> None:
     """Remover cluster/contexto/usuário k3d-cnpj-intel do kubeconfig padrão do kubectl."""
     try:
-        removed = remove_default_kubeconfig()
+        paths = LabPaths.from_root()
+        removed = remove_default_kubeconfig(paths)
     except LabError as exc:
         _fail(exc)
     if removed:
