@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from airflow.sdk import Param, dag, get_current_context, task
+from airflow.sdk import Asset, Param, dag, get_current_context, task
 from cosmos import (
     DbtTaskGroup,
     ExecutionConfig,
@@ -26,6 +26,10 @@ from cosmos.profiles import PostgresUserPasswordProfileMapping
 from cnpj_intel.k8s import LIGHT, MEDIUM, dbt_executor_config
 
 logger = logging.getLogger(__name__)
+
+CNPJ_MART_ASSET = Asset(
+    "postgres://postgres.data.svc.cluster.local:5432/warehouse/marts/fct_mercado_cnpj"
+)
 
 
 def _resolve_dbt_dir() -> Path:
@@ -179,9 +183,54 @@ def cnpj_pipeline() -> None:
         },
     )
 
+    @task(executor_config=LIGHT, outlets=[CNPJ_MART_ASSET])
+    def publish_mart_asset() -> dict[str, int | str]:
+        from cnpj_intel.db import build_warehouse_dsn, open_connection
+
+        month = _resolve_month(get_current_context())
+        dsn = build_warehouse_dsn()
+        with open_connection(dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*)::bigint,
+                    COALESCE(SUM(estabelecimentos), 0)::bigint,
+                    COALESCE(SUM(conflitos_empresa), 0)::bigint
+                FROM marts.fct_mercado_cnpj
+                WHERE compet_month = %s
+                """,
+                (month,),
+            )
+            mart_row = cur.fetchone()
+            mart_rows = int(mart_row[0]) if mart_row is not None else 0
+            estabelecimentos = int(mart_row[1]) if mart_row is not None else 0
+            conflitos = int(mart_row[2]) if mart_row is not None else 0
+            if mart_rows == 0 or estabelecimentos == 0:
+                raise ValueError(f"marts.fct_mercado_cnpj is empty for month={month}")
+
+            cur.execute(
+                """
+                SELECT COUNT(DISTINCT cnpj_basico)::bigint
+                FROM intermediate.int_estabelecimentos_enriquecidos
+                WHERE compet_month = %s
+                """,
+                (month,),
+            )
+            distinct_row = cur.fetchone()
+            empresas_distintas = int(distinct_row[0]) if distinct_row is not None else 0
+
+        return {
+            "month": month,
+            "mart_rows": mart_rows,
+            "estabelecimentos": estabelecimentos,
+            "empresas_distintas": empresas_distintas,
+            "conflitos": conflitos,
+        }
+
     sources = resolve_sources()
     loaded = load_raw_archive.expand(source=sources)
-    loaded >> dbt_warehouse
+    published = publish_mart_asset()
+    loaded >> dbt_warehouse >> published
 
 
 cnpj_pipeline()

@@ -1,0 +1,334 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  labels:
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: monitoring-budget
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+spec:
+  hard:
+    requests.cpu: "1"
+    requests.memory: 1Gi
+    limits.cpu: "2"
+    limits.memory: 2Gi
+    pods: "10"
+    persistentvolumeclaims: "2"
+    services: "6"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: monitoring-defaults
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+spec:
+  limits:
+    - type: Container
+      defaultRequest:
+        cpu: 25m
+        memory: 64Mi
+      default:
+        cpu: 250m
+        memory: 256Mi
+      min:
+        cpu: 10m
+        memory: 16Mi
+      max:
+        cpu: "1"
+        memory: 1Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+    rule_files: [/etc/prometheus/rules.yml]
+    scrape_configs:
+      - job_name: prometheus
+        static_configs:
+          - targets: [localhost:9090]
+      - job_name: airflow-statsd
+        static_configs:
+          - targets: [airflow-statsd.airflow.svc:9102]
+      - job_name: kube-state-metrics
+        static_configs:
+          - targets: [kube-state-metrics.monitoring.svc:8080]
+      - job_name: kubernetes-kubelet-resource
+        scheme: https
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        authorization:
+          credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        kubernetes_sd_configs:
+          - role: node
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_node_name]
+            target_label: node
+          - target_label: __address__
+            replacement: kubernetes.default.svc:443
+          - source_labels: [__meta_kubernetes_node_name]
+            regex: (.+)
+            target_label: __metrics_path__
+            replacement: /api/v1/nodes/${1}/proxy/metrics/resource
+  rules.yml: |
+    groups:
+      - name: cnpj-demo
+        rules:
+          - alert: CnpjMartEstabelecimentosAtivos
+            expr: cnpj_pipeline_mart_estabelecimentos > 0
+            for: 1m
+            labels:
+              severity: info
+            annotations:
+              summary: "CNPJ mart establishments metric active"
+              description: "Airflow/StatsD reported active CNPJ mart establishments."
+              runbook_url: "https://github.com/1cadumagalhaes/cnpj_intel/blob/main/GUIA.md#observabilidade"
+              dashboard_url: "http://127.0.0.1:13000/d/cnpj-demo/cnpj-demo"
+          - alert: CnpjDemoVolumeAcimaDoLimiar
+            expr: cnpj_pipeline_mart_estabelecimentos > 300
+            for: 1m
+            labels:
+              severity: warning
+            annotations:
+              summary: "CNPJ demo volume above exercise threshold"
+              description: "Exercise threshold (300), not a production threshold."
+              runbook_url: "https://github.com/1cadumagalhaes/cnpj_intel/blob/main/GUIA.md#observabilidade"
+              dashboard_url: "http://127.0.0.1:13000/d/cnpj-demo/cnpj-demo"
+          - alert: AirflowStatsdTargetDown
+            expr: up{job="airflow-statsd"} == 0
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Airflow StatsD exporter target is down"
+              description: "Prometheus cannot scrape airflow-statsd.airflow.svc:9102."
+              runbook_url: "https://github.com/1cadumagalhaes/cnpj_intel/blob/main/GUIA.md#observabilidade"
+              dashboard_url: "http://127.0.0.1:13000/d/cnpj-demo/cnpj-demo"
+      - name: cnpj-platform
+        rules:
+          - alert: AirflowDagImportErrors
+            expr: airflow_dag_processing_import_errors > 0
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Airflow DAG import errors detected"
+              description: "Airflow DAG processor reported import errors."
+              runbook_url: "https://github.com/1cadumagalhaes/cnpj_intel/blob/main/GUIA.md#observabilidade"
+              dashboard_url: "http://127.0.0.1:13000/d/airflow-health/airflow-saude-and-execucao"
+          - alert: KubernetesContainerOomKilled
+            expr: sum by (namespace, pod, container) (kube_pod_container_status_terminated_reason{reason="OOMKilled"} == 1 or kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} == 1) > 0
+            for: 1m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Kubernetes container OOMKilled"
+              description: "Container {{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) terminated with OOMKilled."
+              runbook_url: "https://github.com/1cadumagalhaes/cnpj_intel/blob/main/GUIA.md#observabilidade"
+              dashboard_url: "http://127.0.0.1:13000/d/kubernetes-health/kubernetes-saude-do-cluster"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus-k8s-reader
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+rules:
+  - apiGroups: [""]
+    resources:
+      - nodes
+      - nodes/metrics
+      - nodes/proxy
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus-k8s-reader
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prometheus-k8s-reader
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: monitoring
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+spec:
+  type: LoadBalancer
+  selector:
+    app: prometheus
+  ports:
+    - name: http
+      port: 9090
+      targetPort: 9090
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+spec:
+  replicas: 1
+  minReadySeconds: 5
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+        app.kubernetes.io/name: prometheus
+        app.kubernetes.io/part-of: cnpj-intel
+        app.kubernetes.io/owner: cnpj-intel
+    spec:
+      serviceAccountName: prometheus
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v2.55.1@sha256:2659f4c2ebb718e7695cb9b25ffa7d6be64db013daba13e05c875451cf51b0d3
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=6h
+            - --web.listen-address=0.0.0.0:9090
+          ports:
+            - name: http
+              containerPort: 9090
+          startupProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+              readOnly: true
+            - name: data
+              mountPath: /prometheus
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus-config
+        - name: data
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-datasource
+  namespace: monitoring
+  labels:
+    grafana_datasource: "1"
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+data:
+  prometheus.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        uid: prometheus
+        type: prometheus
+        access: proxy
+        url: http://prometheus.monitoring.svc:9090
+        isDefault: true
+        editable: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cnpj-demo-dashboard
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+data:
+  cnpj-demo.json: |
+    {"uid":"cnpj-demo","title":"CNPJ Intel — Mart","schemaVersion":39,"version":1,"panels":[{"id":1,"type":"stat","title":"Estabelecimentos no mart","datasource":{"type":"prometheus","uid":"prometheus"},"targets":[{"expr":"cnpj_pipeline_mart_estabelecimentos","refId":"A","legendFormat":"estabelecimentos"}],"fieldConfig":{"defaults":{"unit":"short"},"overrides":[]},"options":{"reduceOptions":{"calcs":["lastNotNull"],"fields":"","values":false},"orientation":"auto","textMode":"auto","colorMode":"value","graphMode":"none","justifyMode":"auto"},"gridPos":{"h":8,"w":8,"x":0,"y":0}},{"id":2,"type":"stat","title":"Empresas distintas","datasource":{"type":"prometheus","uid":"prometheus"},"targets":[{"expr":"cnpj_pipeline_mart_empresas_distintas","refId":"A","legendFormat":"empresas"}],"fieldConfig":{"defaults":{"unit":"short"},"overrides":[]},"options":{"reduceOptions":{"calcs":["lastNotNull"],"fields":"","values":false},"orientation":"auto","textMode":"auto","colorMode":"value","graphMode":"none","justifyMode":"auto"},"gridPos":{"h":8,"w":8,"x":8,"y":0}},{"id":3,"type":"stat","title":"Conflitos de empresa","datasource":{"type":"prometheus","uid":"prometheus"},"targets":[{"expr":"cnpj_pipeline_mart_conflitos","refId":"A","legendFormat":"conflitos"}],"fieldConfig":{"defaults":{"unit":"short"},"overrides":[]},"options":{"reduceOptions":{"calcs":["lastNotNull"],"fields":"","values":false},"orientation":"auto","textMode":"auto","colorMode":"value","graphMode":"none","justifyMode":"auto"},"gridPos":{"h":8,"w":8,"x":16,"y":0}}],"time":{"from":"now-1h","to":"now"},"timezone":"browser"}

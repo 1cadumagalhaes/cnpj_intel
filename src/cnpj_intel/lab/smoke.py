@@ -1,4 +1,4 @@
-"""Deterministic smoke tests for warehouse, Airflow, pipeline, and backfill (Aula 4)."""
+"""Deterministic smoke tests for warehouse, Airflow, pipeline, backfill, observability."""
 
 from __future__ import annotations
 
@@ -11,10 +11,23 @@ from typing import Literal
 import httpx
 
 from cnpj_intel.lab.cluster import verify_kubeconfig
-from cnpj_intel.lab.config import KUBE_CONTEXT, LabError, LabPaths, run_cmd
+from cnpj_intel.lab.config import (
+    KUBE_CONTEXT,
+    LabError,
+    LabPaths,
+    assert_no_symlinks,
+    assert_safe_local_tree,
+    run_cmd,
+)
 
-SmokeTarget = Literal["warehouse", "airflow", "pipeline", "backfill"]
-SMOKE_TARGETS: tuple[str, ...] = ("warehouse", "airflow", "pipeline", "backfill")
+SmokeTarget = Literal["warehouse", "airflow", "pipeline", "backfill", "observability"]
+SMOKE_TARGETS: tuple[str, ...] = (
+    "warehouse",
+    "airflow",
+    "pipeline",
+    "backfill",
+    "observability",
+)
 
 
 def _kubectl(
@@ -465,14 +478,115 @@ def smoke_backfill(paths: LabPaths) -> str:
     )
 
 
+def smoke_observability(paths: LabPaths) -> str:
+    """Verify Prometheus metrics, Grafana health/datasource/dashboards, alert, and log."""
+    prom_url = "http://127.0.0.1:19090"
+    graf_url = "http://127.0.0.1:13000"
+
+    node_ready_query = 'sum(kube_node_status_condition{condition="Ready",status="true"})'
+    required_metrics: dict[str, float] = {
+        "cnpj_pipeline_mart_estabelecimentos": 0.0,
+        "airflow_dagbag_size": 0.0,
+        node_ready_query: 0.0,
+    }
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        for query, value in required_metrics.items():
+            if value > 0:
+                continue
+            try:
+                resp = httpx.get(
+                    f"{prom_url}/api/v1/query",
+                    params={"query": query},
+                    timeout=10.0,
+                )
+                resp.raise_for_status()
+                result = resp.json().get("data", {}).get("result", [])
+                if result:
+                    required_metrics[query] = float(result[0]["value"][1])
+            except (httpx.HTTPError, KeyError, IndexError, ValueError):
+                pass
+        if all(value > 0 for value in required_metrics.values()):
+            break
+        time.sleep(5)
+    pending = {query: value for query, value in required_metrics.items() if value <= 0}
+    if pending:
+        raise LabError(f"Expected Prometheus health metrics > 0, got {pending}")
+    metric_value = required_metrics["cnpj_pipeline_mart_estabelecimentos"]
+    dagbag_size = required_metrics["airflow_dagbag_size"]
+    ready_nodes = required_metrics[node_ready_query]
+
+    pw_file = paths.secrets_dir / "grafana-admin-password"
+    assert_no_symlinks(paths.local_dir, paths.secrets_dir, pw_file)
+    if not pw_file.is_file():
+        raise LabError(f"Missing Grafana password file: {pw_file}")
+    grafana_pw = pw_file.read_text(encoding="utf-8").strip()
+
+    with httpx.Client(timeout=10.0, auth=("admin", grafana_pw)) as client:
+        health = client.get(f"{graf_url}/api/health")
+        if health.status_code != 200:
+            raise LabError(f"Grafana /api/health returned {health.status_code}")
+
+        ds = client.get(f"{graf_url}/api/datasources/uid/prometheus")
+        ds.raise_for_status()
+        if ds.json().get("type") != "prometheus":
+            raise LabError(f"Unexpected Grafana datasource payload: {ds.json()}")
+
+        search = client.get(f"{graf_url}/api/search", params={"type": "dash-db"})
+        search.raise_for_status()
+        found_uids = {item.get("uid") for item in search.json()}
+        expected_uids = {"cnpj-demo", "airflow-health", "kubernetes-health"}
+        missing_uids = expected_uids - found_uids
+        if missing_uids:
+            raise LabError(f"Grafana dashboards missing: {sorted(missing_uids)}")
+
+    firing_name = ""
+    alert_deadline = time.monotonic() + 90
+    while time.monotonic() < alert_deadline:
+        alerts_resp = httpx.get(f"{prom_url}/api/v1/alerts", timeout=10.0)
+        alerts_resp.raise_for_status()
+        alerts = alerts_resp.json().get("data", {}).get("alerts", [])
+        firing = next(
+            (
+                item
+                for item in alerts
+                if item.get("state") == "firing"
+                and item.get("labels", {}).get("alertname")
+                in {"CnpjMartEstabelecimentosAtivos", "CnpjDemoVolumeAcimaDoLimiar"}
+            ),
+            None,
+        )
+        if firing is not None:
+            firing_name = str(firing["labels"]["alertname"])
+            break
+        time.sleep(5)
+    if not firing_name:
+        raise LabError("Expected a firing Prometheus CNPJ alert, none found")
+
+    assert_safe_local_tree(paths, paths.alerts_log)
+    paths.alerts_log.parent.mkdir(parents=True, exist_ok=True)
+    paths.alerts_log.parent.chmod(0o700)
+    ts = dt.datetime.now(dt.UTC).isoformat()
+    with paths.alerts_log.open("a", encoding="utf-8") as handle:
+        handle.write(f"{ts} {firing_name} firing value={metric_value}\n")
+
+    return (
+        f"observability: metrics cnpj_pipeline_mart_estabelecimentos={metric_value}, "
+        f"airflow_dagbag_size={dagbag_size}, ready_nodes={ready_nodes}; "
+        f"Grafana dashboards cnpj-demo, airflow-health, kubernetes-health OK, "
+        f"alert={firing_name} logged to {paths.alerts_log}"
+    )
+
+
 def run_smoke(paths: LabPaths, target: SmokeTarget = "pipeline") -> list[str]:
-    """Run smoke checks for Aula 4 targets and return summary lines."""
+    """Run smoke checks for Aula 5 targets and return summary lines."""
     verify_kubeconfig(paths.kubeconfig)
     runners = {
         "warehouse": smoke_warehouse,
         "airflow": smoke_airflow,
         "pipeline": smoke_pipeline,
         "backfill": smoke_backfill,
+        "observability": smoke_observability,
     }
     if target not in runners:
         raise LabError(

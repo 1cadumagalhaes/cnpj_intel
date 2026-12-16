@@ -25,6 +25,7 @@ SECRET_GENERATORS: dict[str, Callable[[], str]] = {
     "airflow-jwt-secret": lambda: secrets.token_hex(24),
     "airflow-web-secret": lambda: secrets.token_hex(24),
     "whodb-encryption-key": lambda: secrets.token_hex(32),
+    "grafana-admin-password": lambda: secrets.token_hex(24),
     "fundamentals-token": lambda: secrets.token_hex(24),
 }
 
