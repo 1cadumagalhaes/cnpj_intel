@@ -12,6 +12,8 @@ from pathlib import Path
 
 CLUSTER_NAME = "cnpj-intel"
 KUBE_CONTEXT = "k3d-cnpj-intel"
+KUBE_CLUSTER = KUBE_CONTEXT
+KUBE_USER = f"admin@{KUBE_CONTEXT}"
 REGISTRY_HOST = "k3d-cnpj-registry.localhost"
 REGISTRY_PORT = 5111
 IMAGE_NAME = "cnpj-intel-airflow"
@@ -129,6 +131,18 @@ def repo_identity(root: Path) -> str:
     return hashlib.sha256(canonical).hexdigest()[:16]
 
 
+def default_kubeconfig_path() -> Path:
+    """Return kubectl's active default kubeconfig path, honoring $KUBECONFIG."""
+    raw = os.environ.get("KUBECONFIG", "")
+    candidates = [Path(part).expanduser() for part in raw.split(os.pathsep) if part.strip()]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    if candidates:
+        return candidates[-1]
+    return Path.home() / ".kube" / "config"
+
+
 def build_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     """Return environment dict with ~/.local/bin prepended to PATH."""
     env = dict(os.environ)
@@ -148,6 +162,7 @@ def run_cmd(
     env: Mapping[str, str] | None = None,
     input_text: str | None = None,
     capture: bool = True,
+    stream: bool = False,
     check: bool = True,
     timeout: float | None = None,
     cwd: Path | None = None,
@@ -177,7 +192,7 @@ def run_cmd(
         env=merged_env,
         input=input_text,
         text=True,
-        capture_output=capture,
+        capture_output=capture and not stream,
         check=check,
         timeout=timeout,
         cwd=str(cwd) if cwd is not None else None,

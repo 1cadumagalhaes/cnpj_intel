@@ -10,16 +10,21 @@ import subprocess
 import time
 from pathlib import Path
 
+import yaml
+
 from cnpj_intel.lab.config import (
     CLUSTER_NAME,
     IMAGE_NAME,
+    KUBE_CLUSTER,
     KUBE_CONTEXT,
+    KUBE_USER,
     REGISTRY_HOST,
     REGISTRY_PORT,
     LabError,
     LabPaths,
     assert_no_symlinks,
     assert_safe_local_tree,
+    default_kubeconfig_path,
     repo_identity,
     run_cmd,
 )
@@ -238,6 +243,81 @@ def verify_kubeconfig(kubeconfig: Path, context: str = KUBE_CONTEXT) -> None:
         raise LabError(f"Refusing non-local Kubernetes API endpoint: {server!r}")
 
 
+def _kubeconfig_entries(
+    config: dict[str, object], key: str, source: Path
+) -> list[dict[str, object]]:
+    raw = config.get(key)
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
+        raise LabError(f"Invalid kubeconfig '{key}' list in {source}")
+    return [item for item in raw if isinstance(item, dict)]
+
+
+def _normalize_kubeconfig(raw: str) -> str:
+    """Rewrite a k3d kubeconfig to canonical cluster/context/user names."""
+    try:
+        loaded = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        raise LabError(f"Invalid kubeconfig YAML from k3d: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise LabError("Unexpected kubeconfig content from k3d (expected mapping)")
+
+    placeholder = Path("<k3d>")
+    contexts = _kubeconfig_entries(loaded, "contexts", placeholder)
+    clusters = _kubeconfig_entries(loaded, "clusters", placeholder)
+    users = _kubeconfig_entries(loaded, "users", placeholder)
+    if not contexts or not clusters or not users:
+        raise LabError("Unexpected kubeconfig content from k3d (missing cluster/context/user)")
+
+    current = loaded.get("current-context")
+    context_entry = next((item for item in contexts if item.get("name") == current), contexts[0])
+    context_value = context_entry.get("context")
+    if not isinstance(context_value, dict):
+        raise LabError("Invalid kubeconfig context from k3d")
+    cluster_entry = next(
+        (item for item in clusters if item.get("name") == context_value.get("cluster")), None
+    )
+    user_entry = next(
+        (item for item in users if item.get("name") == context_value.get("user")), None
+    )
+    if cluster_entry is None or user_entry is None:
+        raise LabError("Invalid kubeconfig from k3d (context references missing cluster/user)")
+    cluster_value = cluster_entry.get("cluster")
+    user_value = user_entry.get("user")
+    if not isinstance(cluster_value, dict) or not isinstance(user_value, dict):
+        raise LabError("Invalid kubeconfig entries from k3d")
+
+    canonical_context: dict[str, object] = {"cluster": KUBE_CLUSTER, "user": KUBE_USER}
+    namespace = context_value.get("namespace")
+    if isinstance(namespace, str) and namespace:
+        canonical_context["namespace"] = namespace
+    normalized: dict[str, object] = {
+        "apiVersion": loaded.get("apiVersion", "v1"),
+        "kind": "Config",
+        "clusters": [{"name": KUBE_CLUSTER, "cluster": cluster_value}],
+        "contexts": [{"name": KUBE_CONTEXT, "context": canonical_context}],
+        "users": [{"name": KUBE_USER, "user": user_value}],
+        "current-context": KUBE_CONTEXT,
+        "preferences": loaded.get("preferences", {}),
+    }
+    return yaml.safe_dump(normalized, sort_keys=False)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _write_isolated_kubeconfig(paths: LabPaths) -> None:
     assert_safe_local_tree(paths, paths.kubeconfig)
     try:
@@ -246,18 +326,102 @@ def _write_isolated_kubeconfig(paths: LabPaths) -> None:
         raise _format_cmd_error(exc, "k3d kubeconfig get") from exc
     if not raw_kubeconfig.strip():
         raise LabError("k3d kubeconfig get returned empty output")
+    rendered = _normalize_kubeconfig(raw_kubeconfig)
 
     tmp_path = paths.kubeconfig.with_name(f".kubeconfig.tmp.{os.getpid()}")
     assert_no_symlinks(tmp_path)
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(raw_kubeconfig)
+            handle.write(rendered)
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, paths.kubeconfig)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _load_kubeconfig_file(path: Path) -> dict[str, object]:
+    if not path.exists():
+        return {}
+    if path.is_dir():
+        raise LabError(f"Kubeconfig path is a directory: {path}")
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise LabError(f"Unable to read kubeconfig {path}: {exc}") from exc
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise LabError(f"Invalid kubeconfig {path}: expected mapping")
+    return loaded
+
+
+def configure_default_kubeconfig(paths: LabPaths, *, target: Path | None = None) -> Path:
+    """Merge this cluster's context into kubectl's default kubeconfig and select it."""
+    verify_kubeconfig(paths.kubeconfig)
+    source = _load_kubeconfig_file(paths.kubeconfig)
+    source_clusters = _kubeconfig_entries(source, "clusters", paths.kubeconfig)
+    source_contexts = _kubeconfig_entries(source, "contexts", paths.kubeconfig)
+    source_users = _kubeconfig_entries(source, "users", paths.kubeconfig)
+    cluster_entry = next(
+        (item for item in source_clusters if item.get("name") == KUBE_CLUSTER), None
+    )
+    context_entry = next(
+        (item for item in source_contexts if item.get("name") == KUBE_CONTEXT), None
+    )
+    user_entry = next((item for item in source_users if item.get("name") == KUBE_USER), None)
+    if cluster_entry is None or context_entry is None or user_entry is None:
+        raise LabError(f"Repo kubeconfig {paths.kubeconfig} is missing canonical entries")
+
+    destination = target if target is not None else default_kubeconfig_path()
+    config = _load_kubeconfig_file(destination)
+    for key, name, source_entry in (
+        ("clusters", KUBE_CLUSTER, cluster_entry),
+        ("contexts", KUBE_CONTEXT, context_entry),
+        ("users", KUBE_USER, user_entry),
+    ):
+        entries = _kubeconfig_entries(config, key, destination)
+        entries = [item for item in entries if item.get("name") != name]
+        entries.append(source_entry)
+        config[key] = entries
+    config.setdefault("apiVersion", "v1")
+    config.setdefault("kind", "Config")
+    config.setdefault("preferences", {})
+    config["current-context"] = KUBE_CONTEXT
+    write_target = destination.resolve() if destination.is_symlink() else destination
+    _atomic_write_text(write_target, yaml.safe_dump(config, sort_keys=False))
+    return destination
+
+
+def remove_default_kubeconfig(*, target: Path | None = None) -> bool:
+    """Remove this lab's cluster/context/user from kubectl's default kubeconfig."""
+    destination = target if target is not None else default_kubeconfig_path()
+    if not destination.exists():
+        return False
+    config = _load_kubeconfig_file(destination)
+    changed = False
+    for key, name in (
+        ("clusters", KUBE_CLUSTER),
+        ("contexts", KUBE_CONTEXT),
+        ("users", KUBE_USER),
+    ):
+        entries = _kubeconfig_entries(config, key, destination)
+        kept = [item for item in entries if item.get("name") != name]
+        if len(kept) != len(entries):
+            changed = True
+        config[key] = kept
+    if config.get("current-context") == KUBE_CONTEXT:
+        config["current-context"] = ""
+        changed = True
+    if not changed:
+        return False
+    config.setdefault("apiVersion", "v1")
+    config.setdefault("kind", "Config")
+    config.setdefault("preferences", {})
+    write_target = destination.resolve() if destination.is_symlink() else destination
+    _atomic_write_text(write_target, yaml.safe_dump(config, sort_keys=False))
+    return True
 
 
 def _wait_for_two_ready_nodes(paths: LabPaths) -> None:
@@ -284,7 +448,7 @@ def _wait_for_two_ready_nodes(paths: LabPaths) -> None:
         raise LabError(f"Expected 2 Ready nodes, found total={len(nodes)} ready={ready_count}")
 
 
-def ensure_cluster(paths: LabPaths) -> None:
+def ensure_cluster(paths: LabPaths, *, verbose: bool = False) -> None:
     """Create or reuse the repo-owned k3d cluster and isolated kubeconfig."""
     assert_safe_local_tree(
         paths,
@@ -319,7 +483,11 @@ def ensure_cluster(paths: LabPaths) -> None:
         if cluster_exists():
             verify_cluster_ownership(paths.root)
             if not cluster_running():
-                run_cmd(["k3d", "cluster", "start", CLUSTER_NAME], timeout=180)
+                run_cmd(
+                    ["k3d", "cluster", "start", CLUSTER_NAME],
+                    timeout=180,
+                    stream=verbose,
+                )
         else:
             run_cmd(
                 [
@@ -332,6 +500,7 @@ def ensure_cluster(paths: LabPaths) -> None:
                     "--wait",
                 ],
                 timeout=360,
+                stream=verbose,
             )
             verify_cluster_ownership(paths.root)
     except subprocess.CalledProcessError as exc:
