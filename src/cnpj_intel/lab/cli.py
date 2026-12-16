@@ -11,7 +11,9 @@ from cnpj_intel.lab.cluster import (
     delete_cluster,
     ensure_cluster,
     remove_default_kubeconfig,
+    remove_env_file,
     verify_kubeconfig,
+    write_env_file,
 )
 from cnpj_intel.lab.config import (
     KUBE_CONTEXT,
@@ -86,12 +88,16 @@ def up(
         ensure_cluster(paths, verbose=verbose)
         deployed = deploy_modules(paths, modules)
         default_kubeconfig = configure_default_kubeconfig(paths)
+        env_file = write_env_file(paths)
     except LabError as exc:
         _fail(exc)
     typer.echo(
         f"Lab pronto ({', '.join(deployed)}). Kubeconfig: {paths.kubeconfig} | "
         f"Contexto kubectl: {KUBE_CONTEXT} ({default_kubeconfig})"
     )
+    typer.echo(f"Env gerado: {env_file}")
+    typer.echo(f'Para exportar neste shell: source "{env_file}"')
+    typer.echo(f'export KUBECONFIG="{paths.kubeconfig}"')
 
 
 @app.command("down")
@@ -106,9 +112,12 @@ def down(
     try:
         delete_cluster(paths, force=force)
         removed_context = remove_default_kubeconfig()
+        removed_env = remove_env_file(paths)
     except LabError as exc:
         _fail(exc)
     suffix = f" Contexto kubectl '{KUBE_CONTEXT}' removido." if removed_context else ""
+    if removed_env:
+        suffix += " Entrada do lab removida de .env."
     typer.echo(f"Cluster e segredos locais removidos.{suffix}")
 
 

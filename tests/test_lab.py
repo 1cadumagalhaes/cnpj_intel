@@ -289,6 +289,34 @@ def test_normalize_merge_and_remove_default_kubeconfig(
     assert lab_cluster.remove_default_kubeconfig(target=target) is False
 
 
+def test_write_and_remove_env_file_preserves_other_entries(tmp_path: Path) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    env_path = paths.env_file
+    env_path.write_text("FOO=bar\n", encoding="utf-8")
+
+    written = lab_cluster.write_env_file(paths)
+    assert written == env_path
+    text = env_path.read_text(encoding="utf-8")
+    assert "FOO=bar" in text
+    assert text.count(lab_cluster.ENV_BLOCK_BEGIN) == 1
+    assert text.count(lab_cluster.ENV_BLOCK_END) == 1
+    assert f'export KUBECONFIG="{paths.kubeconfig}"' in text
+    assert env_path.stat().st_mode & 0o777 == 0o600
+
+    lab_cluster.write_env_file(paths)
+    assert env_path.read_text(encoding="utf-8") == text
+
+    assert lab_cluster.remove_env_file(paths) is True
+    assert env_path.read_text(encoding="utf-8") == "FOO=bar\n"
+    assert lab_cluster.remove_env_file(paths) is False
+
+    env_path.unlink()
+    lab_cluster.write_env_file(paths)
+    assert env_path.is_file()
+    assert lab_cluster.remove_env_file(paths) is True
+    assert not env_path.exists()
+
+
 def test_secrets_generation_and_payload_builders(tmp_path: Path) -> None:
     secrets_dir = tmp_path / "secrets"
     first = ensure_local_secrets(secrets_dir)

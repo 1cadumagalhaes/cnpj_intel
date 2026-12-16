@@ -421,6 +421,73 @@ def remove_default_kubeconfig(*, target: Path | None = None) -> bool:
     return True
 
 
+ENV_BLOCK_BEGIN = "# >>> cnpj-lab kubeconfig >>>"
+ENV_BLOCK_END = "# <<< cnpj-lab kubeconfig <<<"
+
+
+def write_env_file(paths: LabPaths) -> Path:
+    """Create/update the repo .env with the isolated KUBECONFIG export block."""
+    env_path = paths.env_file
+    assert_no_symlinks(env_path)
+    if env_path.exists() and not env_path.is_file():
+        raise LabError(f"Env path is not a regular file: {env_path}")
+    existing = env_path.read_text(encoding="utf-8") if env_path.is_file() else ""
+    kept: list[str] = []
+    skipping = False
+    for line in existing.splitlines():
+        if line == ENV_BLOCK_BEGIN:
+            skipping = True
+            continue
+        if line == ENV_BLOCK_END:
+            skipping = False
+            continue
+        if not skipping:
+            kept.append(line)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    if kept:
+        kept.append("")
+    kept.extend(
+        [
+            ENV_BLOCK_BEGIN,
+            f'export KUBECONFIG="{paths.kubeconfig}"',
+            ENV_BLOCK_END,
+        ]
+    )
+    _atomic_write_text(env_path, "\n".join(kept) + "\n")
+    return env_path
+
+
+def remove_env_file(paths: LabPaths) -> bool:
+    """Remove the cnpj-lab block from .env, deleting the file if nothing else remains."""
+    env_path = paths.env_file
+    if not env_path.exists() or not env_path.is_file():
+        return False
+    if env_path.is_symlink():
+        raise LabError(f"Refusing symlinked env file: {env_path}")
+    existing = env_path.read_text(encoding="utf-8")
+    if ENV_BLOCK_BEGIN not in existing:
+        return False
+    kept: list[str] = []
+    skipping = False
+    for line in existing.splitlines():
+        if line == ENV_BLOCK_BEGIN:
+            skipping = True
+            continue
+        if line == ENV_BLOCK_END:
+            skipping = False
+            continue
+        if not skipping:
+            kept.append(line)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    if not any(line.strip() for line in kept):
+        env_path.unlink()
+        return True
+    _atomic_write_text(env_path, "\n".join(kept) + "\n")
+    return True
+
+
 def _wait_for_two_ready_nodes(paths: LabPaths) -> None:
     base = ["kubectl", "--kubeconfig", str(paths.kubeconfig), "--context", KUBE_CONTEXT]
     try:
