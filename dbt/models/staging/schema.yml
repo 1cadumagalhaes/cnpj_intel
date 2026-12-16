@@ -1,0 +1,76 @@
+version: 2
+
+models:
+  - name: stg_cnaes
+    description: "Um código CNAE por competência e código, deduplicado pela carga mais recente."
+    columns:
+      - name: compet_month
+        data_tests:
+          - not_null
+      - name: codigo
+        data_tests:
+          - not_null
+      - name: "compet_month || ':' || codigo"
+        data_tests:
+          - not_null
+          - unique
+
+  - name: stg_municipios
+    description: "Um município por competência e código, deduplicado pela carga mais recente."
+    columns:
+      - name: compet_month
+        data_tests:
+          - not_null
+      - name: codigo
+        data_tests:
+          - not_null
+      - name: "compet_month || ':' || codigo"
+        data_tests:
+          - not_null
+          - unique
+
+  - name: stg_naturezas
+    description: "Uma natureza jurídica por competência e código, deduplicada pela carga mais recente."
+    columns:
+      - name: compet_month
+        data_tests:
+          - not_null
+      - name: codigo
+        data_tests:
+          - not_null
+      - name: "compet_month || ':' || codigo"
+        data_tests:
+          - not_null
+          - unique
+
+  - name: stg_empresas
+    description: "Registros brutos tipados de empresas por competência e arquivo de origem (sem deduplicação)."
+    columns:
+      - name: compet_month
+        data_tests:
+          - not_null
+      - name: cnpj_basico
+        data_tests:
+          - not_null
+
+  - name: stg_estabelecimentos
+    description: "Um estabelecimento por linha bruta tipada e sem PII por competência."
+    columns:
+      - name: compet_month
+        data_tests:
+          - not_null
+      - name: cnpj_basico
+        data_tests:
+          - not_null
+      - name: identificador_matriz_filial
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["1", "2"]
+      - name: situacao_cadastral
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["01", "02", "03", "04", "08"]

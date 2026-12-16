@@ -1,0 +1,27 @@
+# Overlay for local GitDagBundle from a committed bare mirror mounted on k3d nodes.
+# Replaces the `dags-folder` bundle from values.yaml to avoid duplicate dag_id collisions.
+dagProcessor:
+  dagBundleConfigList:
+    - name: cnpj-git
+      classpath: airflow.providers.git.bundles.git.GitDagBundle
+      kwargs:
+        tracking_ref: main
+        subdir: dags
+        repo_url: file:///var/lib/cnpj-git/repo.git
+        refresh_interval: 30
+        view_url_template: https://github.com/1cadumagalhaes/cnpj_intel/tree/{version}/{subdir}
+
+volumes:
+  - name: cnpj-git
+    hostPath:
+      path: /var/lib/cnpj-git
+      type: Directory
+  - name: dag-bundles
+    emptyDir:
+      sizeLimit: 1Gi
+volumeMounts:
+  - name: cnpj-git
+    mountPath: /var/lib/cnpj-git
+    readOnly: true
+  - name: dag-bundles
+    mountPath: /opt/airflow/dag_bundles

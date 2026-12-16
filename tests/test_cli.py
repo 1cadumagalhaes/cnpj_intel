@@ -1,4 +1,4 @@
-"""Typer CLI tests for cnpj-intel and cnpj-lab (Aula 2)."""
+"""Typer CLI tests for cnpj-intel and cnpj-lab (Aula 3)."""
 
 from __future__ import annotations
 
@@ -54,10 +54,9 @@ def test_cnpj_intel_discover_rejects_invalid_month(tmp_path: Path) -> None:
 def test_cnpj_lab_help() -> None:
     result = runner.invoke(lab_cli.app, ["--help"])
     assert result.exit_code == 0
-    for cmd in ("preflight", "up", "down", "smoke", "status"):
+    for cmd in ("preflight", "up", "down", "build-image", "sync-dags", "smoke", "status"):
         assert cmd in result.stdout
-    for future_cmd in ("build-image", "sync-dags", "backfill"):
-        assert future_cmd not in result.stdout
+    assert "backfill" not in result.stdout
 
 
 def test_cnpj_lab_preflight_json_ok_and_fail(

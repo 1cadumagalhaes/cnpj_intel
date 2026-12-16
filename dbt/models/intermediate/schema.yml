@@ -1,0 +1,30 @@
+version: 2
+
+models:
+  - name: int_empresas_consenso
+    description: "Uma empresa consolidada por competência e cnpj_basico com detecção de conflitos entre shards."
+    columns:
+      - name: compet_month
+        data_tests:
+          - not_null
+      - name: cnpj_basico
+        data_tests:
+          - not_null
+      - name: "compet_month || ':' || cnpj_basico"
+        data_tests:
+          - not_null
+          - unique
+
+  - name: int_estabelecimentos_enriquecidos
+    description: "Um estabelecimento enriquecido com consenso da empresa, referências e faixa etária por competência."
+    columns:
+      - name: compet_month
+        data_tests:
+          - not_null
+      - name: cnpj_completo
+        data_tests:
+          - not_null
+      - name: "compet_month || ':' || cnpj_completo"
+        data_tests:
+          - not_null
+          - unique

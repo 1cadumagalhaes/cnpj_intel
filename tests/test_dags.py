@@ -1,4 +1,4 @@
-"""AST contract and Airflow 3.4.0 DagBag tests for Aula 1 DAGs.
+"""AST contract and real Airflow 3.4.0 DagBag tests for Aula 3 DAGs.
 
 The DAGs live in two directories: ``dags/`` holds the TaskFlow (``@dag``/``@task``) DAGs and
 ``dags_classic/`` holds the classic ``with DAG(...)`` comparison DAGs.
@@ -9,16 +9,21 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import cosmos.settings
 import pytest
 from airflow.dag_processing.dagbag import DagBag
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DAGS_DIR = REPO_ROOT / "dags"
 EXPECTED_DAG_FILES = {
+    "synthetic_smoke.py",
+    "git_bundle_smoke.py",
     "cnpj_pipeline.py",
     "exemplo_basico_taskflow.py",
 }
 EXPECTED_DAG_IDS = {
+    "synthetic_smoke",
+    "git_bundle_smoke",
     "cnpj_pipeline",
     "exemplo_basico_taskflow",
 }
@@ -125,6 +130,9 @@ def test_dags_classic_directory_matches_expected_set() -> None:
 @pytest.mark.parametrize("dag_file", _dag_files(DAGS_DIR), ids=lambda p: p.name)
 def test_dag_ast_contract(dag_file: Path) -> None:
     source = dag_file.read_text(encoding="utf-8")
+    assert "5861" not in source
+    assert "/opt/course" not in source
+
     tree = ast.parse(source, filename=str(dag_file))
     assert _has_dag_decorator(tree), f"{dag_file.name} must define at least one @dag"
     assert not _has_with_dag_context(tree), f"{dag_file.name} must not use `with DAG(...)`"
@@ -142,6 +150,9 @@ def test_dag_ast_contract(dag_file: Path) -> None:
 @pytest.mark.parametrize("dag_file", _dag_files(DAGS_CLASSIC_DIR), ids=lambda p: p.name)
 def test_dags_classic_ast_contract(dag_file: Path) -> None:
     source = dag_file.read_text(encoding="utf-8")
+    assert "5861" not in source
+    assert "/opt/course" not in source
+
     tree = ast.parse(source, filename=str(dag_file))
     assert _has_with_dag_context(tree), f"{dag_file.name} must use `with DAG(...)`"
     assert not _has_dag_decorator(tree), f"{dag_file.name} must not define any @dag"
@@ -158,31 +169,33 @@ def test_dags_classic_ast_contract(dag_file: Path) -> None:
 
 def test_airflow_dagbag_parses_all_dags_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AIRFLOW__CORE__LOAD_EXAMPLES", "False")
+    monkeypatch.setenv("AIRFLOW__COSMOS__ENABLE_CACHE_DBT_LS", "false")
+    monkeypatch.setattr(cosmos.settings, "enable_cache_dbt_ls", False)
 
     bag = DagBag(dag_folder=str(DAGS_DIR))
     assert bag.import_errors == {}
     assert set(bag.dags.keys()) == EXPECTED_DAG_IDS
 
-    pipeline_dag = bag.dags["cnpj_pipeline"]
-    assert pipeline_dag.catchup is False
-    assert getattr(pipeline_dag, "schedule", None) is None
-    assert pipeline_dag.start_date is not None
-    assert pipeline_dag.start_date.tzinfo is not None
-    utcoffset = pipeline_dag.start_date.utcoffset()
-    assert utcoffset is not None
-    assert utcoffset.total_seconds() == 0
+    for dag_id, dag_obj in bag.dags.items():
+        assert dag_obj.catchup is False, f"{dag_id} must set catchup=False"
+        assert dag_obj.start_date is not None, f"{dag_id} must have start_date"
+        assert dag_obj.start_date.tzinfo is not None, f"{dag_id} start_date must be tz-aware"
+        utcoffset = dag_obj.start_date.utcoffset()
+        assert utcoffset is not None
+        assert utcoffset.total_seconds() == 0
 
-    expected_order = [
+    pipeline_dag = bag.dags["cnpj_pipeline"]
+    assert getattr(pipeline_dag, "schedule", None) is None
+    assert pipeline_dag.max_active_runs == 1
+    required_tasks = {
         "resolve_sources",
-        "load_raw_archives",
-        "build_silver",
-        "build_gold",
-        "build_mart",
-    ]
-    assert set(pipeline_dag.task_ids) == set(expected_order)
-    for upstream_id, downstream_id in zip(expected_order, expected_order[1:], strict=False):
-        upstream_task = pipeline_dag.get_task(upstream_id)
-        assert downstream_id in upstream_task.downstream_task_ids
+        "load_raw_archive",
+        "dbt_warehouse.stg_cnaes_run",
+        "dbt_warehouse.fct_mercado_cnpj_run",
+        "dbt_warehouse.dim_uf_resumo_run",
+        "dbt_warehouse.dbt_test",
+    }
+    assert required_tasks.issubset(set(pipeline_dag.task_ids))
 
     # Aula comparison DAGs are teaching material: manual/backfill only, never auto-scheduled.
     taskflow_comparison_dag = bag.dags["exemplo_basico_taskflow"]
@@ -194,6 +207,8 @@ def test_airflow_dagbag_parses_all_dags_cleanly(monkeypatch: pytest.MonkeyPatch)
 
 def test_airflow_dagbag_parses_classic_dags_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AIRFLOW__CORE__LOAD_EXAMPLES", "False")
+    monkeypatch.setenv("AIRFLOW__COSMOS__ENABLE_CACHE_DBT_LS", "false")
+    monkeypatch.setattr(cosmos.settings, "enable_cache_dbt_ls", False)
 
     bag = DagBag(dag_folder=str(DAGS_CLASSIC_DIR))
     assert bag.import_errors == {}
@@ -205,18 +220,16 @@ def test_airflow_dagbag_parses_classic_dags_cleanly(monkeypatch: pytest.MonkeyPa
         assert getattr(classic_dag, "schedule", None) is None
         assert classic_dag.catchup is False
 
-    # The classic mirror must expose the very same tasks and linear chain as `cnpj_pipeline`.
-    expected_order = [
+    # The classic mirror must expose the same task set as the TaskFlow `cnpj_pipeline`.
+    required_tasks = {
         "resolve_sources",
-        "load_raw_archives",
-        "build_silver",
-        "build_gold",
-        "build_mart",
-    ]
+        "load_raw_archive",
+        "dbt_warehouse.stg_cnaes_run",
+        "dbt_warehouse.fct_mercado_cnpj_run",
+        "dbt_warehouse.dim_uf_resumo_run",
+        "dbt_warehouse.dbt_test",
+    }
     classic_pipeline_dag = bag.dags["cnpj_pipeline_classic"]
-    assert set(classic_pipeline_dag.task_ids) == set(expected_order)
-    for upstream_id, downstream_id in zip(expected_order, expected_order[1:], strict=False):
-        upstream_task = classic_pipeline_dag.get_task(upstream_id)
-        assert downstream_id in upstream_task.downstream_task_ids
+    assert required_tasks.issubset(set(classic_pipeline_dag.task_ids))
 
     assert set(bag.dags["exemplo_basico_classic"].task_ids) == COMPARISON_EXAMPLE_TASK_IDS

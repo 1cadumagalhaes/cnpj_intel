@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import secrets
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from urllib.parse import quote
 
 import yaml
 
@@ -17,6 +19,11 @@ SECRET_GENERATORS: dict[str, Callable[[], str]] = {
     "airflow-db-password": lambda: secrets.token_hex(24),
     "warehouse-db-password": lambda: secrets.token_hex(24),
     "keda-db-password": lambda: secrets.token_hex(24),
+    "airflow-admin-password": lambda: secrets.token_hex(24),
+    "airflow-fernet-key": lambda: base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii"),
+    "airflow-api-secret": lambda: secrets.token_hex(24),
+    "airflow-jwt-secret": lambda: secrets.token_hex(24),
+    "airflow-web-secret": lambda: secrets.token_hex(24),
     "whodb-encryption-key": lambda: secrets.token_hex(32),
     "fundamentals-token": lambda: secrets.token_hex(24),
 }
@@ -140,4 +147,32 @@ def build_warehouse_secrets(values: Mapping[str, str]) -> dict[str, dict[str, st
             "postgres": whodb_profiles,
             "encryption-key": values["whodb-encryption-key"],
         },
+    }
+
+
+def build_airflow_secrets(values: Mapping[str, str]) -> dict[str, dict[str, str]]:
+    """Build Secret payloads for namespace `airflow`."""
+    airflow_pw = quote(values["airflow-db-password"], safe="")
+    warehouse_pw = quote(values["warehouse-db-password"], safe="")
+    return {
+        "airflow-metadata": {
+            "connection": (
+                f"postgresql+psycopg2://airflow:{airflow_pw}"
+                "@postgres.data.svc.cluster.local:5432/airflow"
+            )
+        },
+        "airflow-warehouse-conn": {
+            "connection": (
+                f"postgresql://warehouse:{warehouse_pw}"
+                "@postgres.data.svc.cluster.local:5432/warehouse"
+            ),
+            "password": values["warehouse-db-password"],
+        },
+        "airflow-admin-auth": {
+            "simple-auth-passwords.json": json.dumps({"admin": values["airflow-admin-password"]})
+        },
+        "airflow-fernet": {"fernet-key": values["airflow-fernet-key"]},
+        "airflow-api-secret": {"api-secret-key": values["airflow-api-secret"]},
+        "airflow-jwt-secret": {"jwt-secret": values["airflow-jwt-secret"]},
+        "airflow-webserver-secret": {"webserver-secret-key": values["airflow-web-secret"]},
     }
