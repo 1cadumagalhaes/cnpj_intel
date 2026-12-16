@@ -125,9 +125,16 @@ def verify_cluster_ownership(root: Path) -> None:
     except json.JSONDecodeError as exc:
         raise LabError(f"Invalid JSON from docker inspect: {exc}") from exc
 
+    owned_nodes: list[dict[str, object]] = []
     for container in inspected:
         cname = container.get("Name", "<unknown>").lstrip("/")
         labels = (container.get("Config") or {}).get("Labels") or {}
+        # k3d keeps helper containers (e.g. k3d-<cluster>-tools, role=noRole) and the
+        # registry (role=registry) alongside cluster nodes; those are not rendered by
+        # the cluster config labels, so only check server/agent/loadbalancer containers.
+        if labels.get("k3d.role") not in {"server", "agent", "loadbalancer"}:
+            continue
+        owned_nodes.append(container)
         actual_id = labels.get("cnpj-intel.lab/repo")
         if actual_id != expected_id:
             raise LabError(
@@ -135,6 +142,11 @@ def verify_cluster_ownership(root: Path) -> None:
                 f"(expected cnpj-intel.lab/repo={expected_id}, found {actual_id!r}); "
                 "use --force to override on `down`."
             )
+    if len(owned_nodes) < 2:
+        raise LabError(
+            f"Cluster {CLUSTER_NAME} has fewer than 2 node containers ({names}); "
+            "refusing reuse/delete."
+        )
 
 
 def _make_world_readable_tree(path: Path) -> None:
