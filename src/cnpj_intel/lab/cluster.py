@@ -357,6 +357,30 @@ def _load_kubeconfig_file(path: Path) -> dict[str, object]:
     return loaded
 
 
+def _read_previous_context(path: Path) -> str | None:
+    """Return the kubectl context saved before the lab took over, if any."""
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value or None
+
+
+def _write_previous_context(path: Path, value: str) -> None:
+    assert_no_symlinks(path)
+    _atomic_write_text(path, f"{value}\n")
+
+
+def _clear_previous_context(path: Path) -> bool:
+    if not path.exists():
+        return False
+    try:
+        path.unlink()
+    except OSError:
+        return False
+    return True
+
+
 def configure_default_kubeconfig(paths: LabPaths, *, target: Path | None = None) -> Path:
     """Merge this cluster's context into kubectl's default kubeconfig and select it."""
     verify_kubeconfig(paths.kubeconfig)
@@ -376,6 +400,10 @@ def configure_default_kubeconfig(paths: LabPaths, *, target: Path | None = None)
 
     destination = target if target is not None else default_kubeconfig_path()
     config = _load_kubeconfig_file(destination)
+    # Remember the context the user had before the lab stole it, so `down` can give it back.
+    previous = config.get("current-context")
+    if isinstance(previous, str) and previous and previous != KUBE_CONTEXT:
+        _write_previous_context(paths.previous_context, previous)
     for key, name, source_entry in (
         ("clusters", KUBE_CLUSTER, cluster_entry),
         ("contexts", KUBE_CONTEXT, context_entry),
@@ -394,10 +422,12 @@ def configure_default_kubeconfig(paths: LabPaths, *, target: Path | None = None)
     return destination
 
 
-def remove_default_kubeconfig(*, target: Path | None = None) -> bool:
-    """Remove this lab's cluster/context/user from kubectl's default kubeconfig."""
+def remove_default_kubeconfig(paths: LabPaths, *, target: Path | None = None) -> bool:
+    """Remove this lab's cluster/context/user and restore the previous kubectl context."""
     destination = target if target is not None else default_kubeconfig_path()
+    previous_context = _read_previous_context(paths.previous_context)
     if not destination.exists():
+        _clear_previous_context(paths.previous_context)
         return False
     config = _load_kubeconfig_file(destination)
     changed = False
@@ -412,7 +442,13 @@ def remove_default_kubeconfig(*, target: Path | None = None) -> bool:
             changed = True
         config[key] = kept
     if config.get("current-context") == KUBE_CONTEXT:
-        config["current-context"] = ""
+        available = {
+            item.get("name") for item in _kubeconfig_entries(config, "contexts", destination)
+        }
+        # Restore only a context that still exists after the lab entries were dropped.
+        config["current-context"] = previous_context if previous_context in available else ""
+        changed = True
+    if _clear_previous_context(paths.previous_context):
         changed = True
     if not changed:
         return False
