@@ -93,7 +93,7 @@ def _resolve_month(context: Any) -> str:
     max_active_runs=1,
     max_active_tasks=6,
     rerun_with_latest_version=False,
-    dagrun_timeout=timedelta(hours=2),
+    dagrun_timeout=timedelta(hours=4),
     default_args={
         "retries": 2,
         "retry_delay": timedelta(seconds=20),
@@ -125,6 +125,7 @@ def cnpj_pipeline() -> None:
     @task(
         executor_config=MEDIUM,
         max_active_tis_per_dag=int(os.getenv("CNPJ_MAX_ACTIVE_INGEST", "2")),
+        execution_timeout=timedelta(minutes=60),
     )
     def load_raw_archive(source: dict[str, str]) -> dict[str, int | float | str]:
         from cnpj_intel.db import build_warehouse_dsn
@@ -151,7 +152,7 @@ def cnpj_pipeline() -> None:
         dbt_executable_path=DBT_EXECUTABLE,
         setup_operator_args={
             "executor_config": MEDIUM,
-            "execution_timeout": timedelta(minutes=30),
+            "execution_timeout": timedelta(hours=2),
         },
     )
     dbt_warehouse = DbtTaskGroup(
@@ -167,7 +168,7 @@ def cnpj_pipeline() -> None:
             target_name="local",
             profile_mapping=PostgresUserPasswordProfileMapping(
                 conn_id="warehouse_postgres",
-                profile_args={"schema": "marts", "threads": 4},
+                profile_args={"schema": "marts", "threads": int(os.getenv("DBT_THREADS", "2"))},
             ),
         ),
         render_config=RenderConfig(

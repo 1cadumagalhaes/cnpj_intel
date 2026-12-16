@@ -29,12 +29,12 @@ def _send_statsd_gauges(host: str, port: int, gauges: dict[str, int]) -> None:
     schedule=[CNPJ_MART_ASSET],
     catchup=False,
     max_active_runs=1,
-    dagrun_timeout=timedelta(minutes=10),
+    dagrun_timeout=timedelta(minutes=20),
     default_args={
         "retries": 2,
         "retry_delay": timedelta(seconds=15),
         "retry_exponential_backoff": True,
-        "execution_timeout": timedelta(minutes=5),
+        "execution_timeout": timedelta(minutes=15),
     },
     tags=["cnpj", "assets", "observability"],
 )

@@ -1,0 +1,45 @@
+# Overlay de valores para o "run real" da Receita Federal (depois da Aula 6).
+#
+# Aplique por cima do que o `uv run cnpj-lab up` já configurou:
+#
+#   helm upgrade airflow apache-airflow/airflow -n airflow --reuse-values \
+#     -f infra/airflow/values-run-real.yaml
+#
+# `--reuse-values` mantém as imagens/tags e os secrets que o `cnpj-lab` montou;
+# este arquivo só acrescenta as variáveis abaixo ao `extraEnv` de todos os
+# componentes (scheduler, dag-processor, api-server e pods do KubernetesExecutor).
+extraEnv: |
+  - name: AIRFLOW_CONN_WAREHOUSE_POSTGRES
+    valueFrom:
+      secretKeyRef:
+        name: airflow-warehouse-conn
+        key: connection
+  - name: WAREHOUSE_PG_HOST
+    value: postgres.data.svc.cluster.local
+  - name: WAREHOUSE_PG_PORT
+    value: "5432"
+  - name: WAREHOUSE_PG_DB
+    value: warehouse
+  - name: WAREHOUSE_PG_USER
+    value: warehouse
+  - name: WAREHOUSE_PG_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: airflow-warehouse-conn
+        key: password
+  - name: DBT_PROJECT_DIR
+    value: /opt/airflow/dbt
+  - name: DBT_EXECUTABLE_PATH
+    value: /usr/local/bin/dbt
+  - name: DBT_ALLOW_EXPERIMENTAL_ADAPTERS
+    value: "true"
+  # --- run real ---------------------------------------------------------
+  # COPY/INSERT de um ZIP de 2 GB não cabe nos 120s padrão.
+  - name: WAREHOUSE_STATEMENT_TIMEOUT_MS
+    value: "1800000"
+  # 4 pods de ingestão em paralelo (o padrão da DAG é 2).
+  - name: CNPJ_MAX_ACTIVE_INGEST
+    value: "4"
+  # 2 threads no dbt: 4 satura o Postgres de 6 CPU e alonga o build.
+  - name: DBT_THREADS
+    value: "2"

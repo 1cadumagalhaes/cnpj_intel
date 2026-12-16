@@ -280,6 +280,62 @@ def test_open_connection_validates_timeouts(monkeypatch: pytest.MonkeyPatch) -> 
     )
 
 
+def test_open_connection_reads_timeouts_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("WAREHOUSE_STATEMENT_TIMEOUT_MS", raising=False)
+    monkeypatch.delenv("WAREHOUSE_IDLE_TX_TIMEOUT_MS", raising=False)
+
+    captured: list[str] = []
+
+    def fake_connect(_dsn: str, **kwargs: Any) -> str:
+        captured.append(kwargs["options"])
+        return "conn"
+
+    monkeypatch.setattr(db.psycopg, "connect", fake_connect)
+
+    assert open_connection("postgresql://u:p@localhost/db") == "conn"
+    assert (
+        captured[-1] == "-c statement_timeout=120000 -c idle_in_transaction_session_timeout=60000"
+    )
+
+    monkeypatch.setenv("WAREHOUSE_STATEMENT_TIMEOUT_MS", "240000")
+    monkeypatch.setenv("WAREHOUSE_IDLE_TX_TIMEOUT_MS", "90000")
+    assert open_connection("postgresql://u:p@localhost/db") == "conn"
+    assert (
+        captured[-1] == "-c statement_timeout=240000 -c idle_in_transaction_session_timeout=90000"
+    )
+
+    monkeypatch.setenv("WAREHOUSE_STATEMENT_TIMEOUT_MS", "0")
+    with pytest.raises(ValueError, match="statement_timeout_ms"):
+        open_connection("postgresql://u:p@localhost/db")
+
+    monkeypatch.setenv("WAREHOUSE_STATEMENT_TIMEOUT_MS", "120000")
+    monkeypatch.setenv("WAREHOUSE_IDLE_TX_TIMEOUT_MS", "-10")
+    with pytest.raises(ValueError, match="idle_tx_timeout_ms"):
+        open_connection("postgresql://u:p@localhost/db")
+
+
+def test_iter_archive_rows_strips_nul_bytes_preserving_crc(tmp_path: Path) -> None:
+    zip_path = tmp_path / "Cnaes.zip"
+    payload = b"0111301;Cultivo\x00 de arroz\n0111302;Cultivo de \x00milho\x00\n"
+    _write_raw_zip(zip_path, {"Cnaes.csv": payload}, stored=True)
+
+    rows = list(iter_archive_rows(zip_path, "Cnaes.zip"))
+    assert rows == [
+        ("0111301", "Cultivo de arroz"),
+        ("0111302", "Cultivo de milho"),
+    ]
+    assert all("\x00" not in cell for row in rows for cell in row)
+
+    corrupt_zip = tmp_path / "Cnaes_corrupt.zip"
+    _write_raw_zip(corrupt_zip, {"Cnaes.csv": payload}, stored=True)
+    raw = bytearray(corrupt_zip.read_bytes())
+    idx = raw.index(b"arroz")
+    raw[idx] ^= 0xFF
+    corrupt_zip.write_bytes(bytes(raw))
+    with pytest.raises((zipfile.BadZipFile, ValueError), match="CRC"):
+        list(iter_archive_rows(corrupt_zip, "Cnaes.zip"))
+
+
 def test_dbt_executor_config_selects_light_for_watcher_and_medium_otherwise() -> None:
     assert dbt_executor_config(ExecutionConfig(execution_mode=ExecutionMode.WATCHER)) is LIGHT
     assert dbt_executor_config(ExecutionConfig(execution_mode=ExecutionMode.LOCAL)) is MEDIUM

@@ -479,6 +479,122 @@ uv run cnpj-lab down
 
 ---
 
+## Run real — base completa da Receita Federal (depois da Aula 6)
+
+Até aqui todo o laboratório rodou em `mode="demo"`: 9 ZIPs sintéticos, **2.000 estabelecimentos** e **1.002 empresas**, que cabem em 512Mi de RAM. Este módulo roda **a competência real inteira** da Receita Federal (`mode="receita"`), que é o que mostra onde a pipeline dói de verdade.
+
+Números medidos nesta máquina (competência `2026-11`, host de 12 cores / 31 GiB):
+
+| Etapa | Medida |
+|---|---|
+| ZIPs baixados via WebDAV | **23 arquivos**, `6,43 GiB` compactados |
+| Linhas brutas no `raw` | **`145.449.026`** (`estabelecimentos` `8.772 MB`, `empresas` `5.633 MB`) |
+| Banco `warehouse` depois do build | **`37 GB`** |
+| Duração da `cnpj_pipeline` | **`47m46s`** (`37/37` tasks `success`) |
+| `int_empresas_consenso` / `int_estabelecimentos_enriquecidos` | `2m36s` / `16m02s` |
+| `marts.fct_mercado_cnpj` | `122 MB`, **`753.924`** linhas |
+| Totais publicados no Prometheus | **`74.373.417`** estabelecimentos, **`28.654.378`** ativos, **`71.068.585`** empresas distintas, **`51`** conflitos |
+
+### Pré-requisitos de dimensionamento
+
+| Recurso | `demo` (aulas) | `run real` |
+|---|---|---|
+| Memória do daemon Docker | `8 GB` (`.wslconfig`) | **`≥ 12 GB`** — não roda nos 8 GB do padrão do curso |
+| Disco livre no host | `2 GB` (PVC do Postgres) | **`≥ 45 GB`** |
+| `postgres` (limits) | `250m` / `512Mi` | `6` CPU / `6Gi` (patch abaixo) |
+| `statement_timeout` | `120s` | `1800s` |
+
+### 1. O que muda no código (e por quê)
+
+Os ajustes abaixo foram feitos depois de ver a carga real quebrar:
+
+| Arquivo | Mudança | Sintoma que ela resolve |
+|---|---|---|
+| `src/cnpj_intel/db.py` | timeouts lidos de `WAREHOUSE_STATEMENT_TIMEOUT_MS` / `WAREHOUSE_IDLE_TX_TIMEOUT_MS` | `COPY` de `Estabelecimentos0.zip` (2,16 GiB) estourava o timeout fixo de 2 min |
+| `src/cnpj_intel/ingest.py` | remove bytes `\x00` antes do `csv.reader` | os arquivos reais trazem NUL dentro do `latin-1` e o Postgres rejeita a linha |
+| `dbt/models/staging/stg_estabelecimentos.sql` | valida `AAAAMMDD` (ano 1800–2100, mês 1–12, dia válido com bissexto) antes do `to_date` | datas impossíveis da base real abortavam o `dbt build` |
+| `dbt/dbt_project.yml` | `intermediate` materializada como `table` (era `view`) | view de 37M linhas recompilava a cada leitura e os marts não terminavam |
+| `dags/cnpj_pipeline.py` | `dagrun_timeout` 2h→4h, `execution_timeout` 60 min no ingest, 2h no dbt, `threads` via `DBT_THREADS` | a run real leva ~48 min e o `dbt build` sozinho passa de 30 min |
+| `dags_classic/cnpj_pipeline_classic.py` | os mesmos ajustes | é o espelho clássico, tem que acompanhar |
+| `dags/cnpj_mart_metrics.py` | `dagrun_timeout` 10→20 min, `execution_timeout` 5→15 min | o `COUNT(DISTINCT cnpj_basico)` sobre 71M empresas passa de 5 min |
+
+### 2. Ajustar o PostgreSQL para a escala real
+
+```bash
+export KUBECONFIG="$PWD/.local/k3d/kubeconfig"
+kubectl -n data patch deployment postgres --type=strategic \
+  --patch-file infra/warehouse/postgres-run-real.patch.yaml
+kubectl -n data rollout status deployment/postgres --timeout=180s
+```
+
+O patch (`infra/warehouse/postgres-run-real.patch.yaml`) sobe os limits para `6`/`6Gi`, troca os `args` do Postgres (`shared_buffers=1536MB`, `work_mem=64MB`, `maintenance_work_mem=512MB`, `max_wal_size=4GB`, `synchronous_commit=off`, paralelismo) e dá `2Gi` de `/dev/shm` — sem isso o `dbt build` morre em `could not resize shared memory segment`.
+
+> **Atenção ao PVC:** `postgres-data` continua pedindo `2Gi` (`local-path` não impõe cota). Os `37 GB` ficam no disco do nó — em VM/WSL2 com pouco disco isso derruba o Docker, não o Postgres.
+
+### 3. Variáveis de ambiente do Airflow
+
+```bash
+helm upgrade airflow apache-airflow/airflow -n airflow --reuse-values \
+  -f infra/airflow/values-run-real.yaml
+kubectl -n airflow rollout status deployment/airflow-scheduler --timeout=300s
+```
+
+`infra/airflow/values-run-real.yaml` acrescenta `WAREHOUSE_STATEMENT_TIMEOUT_MS=1800000`, `CNPJ_MAX_ACTIVE_INGEST=4` (4 pods de ingestão em paralelo) e `DBT_THREADS=2`.
+
+### 4. Disparar a competência real
+
+```bash
+kubectl -n airflow exec deploy/airflow-scheduler -- \
+  airflow dags trigger cnpj_pipeline -c '{"mode": "receita", "month": "2026-11"}'
+```
+
+Acompanhe com `airflow dags list-runs -d cnpj_pipeline` ou na UI (`http://127.0.0.1:18080`). Quando o Asset `fct_mercado_cnpj` fecha, `cnpj_mart_metrics` dispara sozinho e publica os três gauges no StatsD.
+
+Se o Grafana foi reiniciado depois da run, os gauges somem com o Prometheus (são gauge em memória do exporter): reexecute a métrica com `airflow dags trigger cnpj_mart_metrics`.
+
+### 5. Verificar os números reais
+
+```bash
+kubectl -n data exec deploy/postgres -- psql -U postgres -d warehouse -c "
+  SELECT count(*) AS arquivos, sum(row_count) AS linhas_brutas FROM raw.ingestion_runs;"
+kubectl -n data exec deploy/postgres -- psql -U postgres -d warehouse -c "
+  SELECT count(*) AS linhas_mart FROM marts.fct_mercado_cnpj;"
+kubectl -n data exec deploy/postgres -- psql -U postgres -d warehouse -c "
+  SELECT uf_grupo, estabelecimentos, ativos, empresas_distintas, conflitos_empresa,
+         round(pct_ativos::numeric, 2) AS pct_ativos
+  FROM marts.dim_uf_resumo ORDER BY estabelecimentos DESC LIMIT 10;"
+```
+
+Top 10 UFs medidos em `2026-11` (`28` grupos no total):
+
+| UF | Estabelecimentos | Ativos | Empresas distintas | Conflitos | % Ativos |
+|---|---:|---:|---:|---:|---:|
+| SP | 21.537.441 | 8.832.151 | 20.570.599 | 51 | 41,01% |
+| MG | 8.042.946 | 2.974.449 | 7.750.829 | 0 | 36,98% |
+| RJ | 6.298.976 | 2.339.292 | 6.101.641 | 0 | 37,14% |
+| PR | 5.068.486 | 2.033.942 | 4.877.285 | 0 | 40,13% |
+| RS | 5.049.669 | 1.777.043 | 4.821.526 | 0 | 35,19% |
+| BA | 3.659.943 | 1.292.930 | 3.522.827 | 0 | 35,33% |
+| SC | 3.639.756 | 1.570.219 | 3.493.669 | 0 | 43,14% |
+| GO | 2.698.774 | 1.073.041 | 2.615.658 | 0 | 39,76% |
+| PE | 2.218.642 | 757.574 | 2.135.388 | 0 | 34,15% |
+| CE | 2.111.819 | 771.102 | 2.037.131 | 0 | 36,51% |
+
+Os `51` conflitos de SP são o único grupo com `empresas_distintas` menor que o total de estabelecimentos ativos na mesma UF — é o `int_empresas_consenso` resolvendo `cnpj_basico` que aparece com mais de uma razão social na base real.
+
+### 6. Voltar ao perfil de aula
+
+```bash
+uv run cnpj-lab up --modules warehouse   # reaplica infra/warehouse/postgres.yaml
+helm upgrade airflow apache-airflow/airflow -n airflow --reuse-values \
+  -f infra/airflow/values.yaml
+uv run cnpj-lab down                      # ou derruba tudo e recomeça do demo
+```
+
+As evidências desta execução (contagens, queries e métricas coletadas) estão em [EVIDENCE/run-real-receita.md](EVIDENCE/run-real-receita.md).
+
+---
+
 ## Evidências Visuais (Capturas de Tela)
 
 As 6 capturas de tela validadas no ambiente estão disponíveis em `EVIDENCE/screenshots/`:

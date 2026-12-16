@@ -158,10 +158,14 @@ def build_warehouse_dsn(
 
 def open_connection(
     dsn: str,
-    statement_timeout_ms: int = 120_000,
-    idle_tx_timeout_ms: int = 60_000,
+    statement_timeout_ms: int | None = None,
+    idle_tx_timeout_ms: int | None = None,
 ) -> psycopg.Connection:
     """Open a non-autocommit psycopg connection with bounded statement and idle-tx timeouts."""
+    if statement_timeout_ms is None:
+        statement_timeout_ms = int(os.getenv("WAREHOUSE_STATEMENT_TIMEOUT_MS", "120000"))
+    if idle_tx_timeout_ms is None:
+        idle_tx_timeout_ms = int(os.getenv("WAREHOUSE_IDLE_TX_TIMEOUT_MS", "60000"))
     if statement_timeout_ms <= 0:
         raise ValueError("statement_timeout_ms must be positive")
     if idle_tx_timeout_ms <= 0:

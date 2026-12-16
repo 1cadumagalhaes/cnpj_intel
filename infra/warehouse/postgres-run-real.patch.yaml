@@ -1,0 +1,57 @@
+# Strategic merge patch para rodar a competência REAL da Receita Federal
+# (`cnpj_pipeline` com mode="receita": 23 ZIPs, ~145M linhas, ~37 GB no banco).
+#
+# NÃO é usado no laboratório das aulas 1–6: os manifests de aluno ficam com
+# 100m/512Mi de propósito (o custo do `demo` é ~72Mi). Aplique apenas no "run real",
+# com o cluster já de pé e o host com RAM/disco suficientes.
+#
+#   kubectl -n data patch deployment postgres --type=strategic \
+#     --patch-file infra/warehouse/postgres-run-real.patch.yaml
+#
+# Reverter para o perfil de aula:
+#   uv run cnpj-lab up --modules warehouse   (reaplica infra/warehouse/postgres.yaml)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: data
+spec:
+  template:
+    spec:
+      containers:
+        - name: postgres
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "6"
+              memory: 6Gi
+          args:
+            - -c
+            - shared_buffers=1536MB
+            - -c
+            - work_mem=64MB
+            - -c
+            - maintenance_work_mem=512MB
+            - -c
+            - effective_cache_size=4GB
+            - -c
+            - max_wal_size=4GB
+            - -c
+            - checkpoint_completion_target=0.9
+            - -c
+            - synchronous_commit=off
+            - -c
+            - max_parallel_workers_per_gather=4
+            - -c
+            - max_parallel_workers=6
+            - -c
+            - max_worker_processes=8
+            - -c
+            - max_parallel_maintenance_workers=4
+      volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi

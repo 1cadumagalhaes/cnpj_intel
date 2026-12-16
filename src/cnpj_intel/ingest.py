@@ -114,7 +114,7 @@ def iter_archive_rows(zip_path: Path, name: str) -> Iterator[tuple[str, ...]]:
             buffered = io.BufferedReader(verified, buffer_size=_CHUNK_SIZE)
             text_stream = io.TextIOWrapper(buffered, encoding="latin-1", newline="")
             reader = csv.reader(
-                text_stream,
+                (line.replace("\x00", "") for line in text_stream),
                 delimiter=";",
                 quotechar='"',
                 doublequote=True,
