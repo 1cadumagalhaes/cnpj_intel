@@ -101,6 +101,10 @@ class LabPaths:
     def dags_dir(self) -> Path:
         return self.root / "dags"
 
+    @property
+    def env_file(self) -> Path:
+        return self.root / ".env"
+
 
 def assert_no_symlinks(*paths: Path) -> None:
     """Refuse symlinks on .local state paths and their intermediate segments."""
