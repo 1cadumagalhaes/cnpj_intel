@@ -16,7 +16,9 @@ from cnpj_intel.lab import deploy as lab_deploy
 from cnpj_intel.lab import smoke as lab_smoke
 from cnpj_intel.lab.cluster import render_k3d_config
 from cnpj_intel.lab.config import (
+    KUBE_CLUSTER,
     KUBE_CONTEXT,
+    KUBE_USER,
     LabError,
     LabPaths,
     repo_identity,
@@ -291,13 +293,87 @@ def test_normalize_merge_and_remove_default_kubeconfig(
     assert len(merged_again["contexts"]) == 2
     assert len(merged_again["users"]) == 2
 
-    assert lab_cluster.remove_default_kubeconfig(target=target) is True
+    assert lab_cluster.remove_default_kubeconfig(paths, target=target) is True
     cleaned = yaml.safe_load(target.read_text(encoding="utf-8"))
-    assert cleaned["current-context"] == ""
+    # The lab stole 'other' on configure; removing the lab entries gives it back.
+    assert cleaned["current-context"] == "other"
     assert [c["name"] for c in cleaned["clusters"]] == ["other"]
     assert [c["name"] for c in cleaned["contexts"]] == ["other"]
     assert [u["name"] for u in cleaned["users"]] == ["other-user"]
-    assert lab_cluster.remove_default_kubeconfig(target=target) is False
+    assert not paths.previous_context.exists()
+    assert lab_cluster.remove_default_kubeconfig(paths, target=target) is False
+
+
+def test_remove_default_kubeconfig_restores_saved_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`down` must hand kubectl back its previous context, not leave it blank."""
+    paths = LabPaths.from_root(tmp_path)
+    monkeypatch.setattr(lab_cluster, "verify_kubeconfig", lambda _kc: None)
+    paths.kubeconfig.parent.mkdir(parents=True)
+    paths.kubeconfig.write_text(
+        yaml.safe_dump(
+            {
+                "apiVersion": "v1",
+                "kind": "Config",
+                "clusters": [{"name": KUBE_CLUSTER, "cluster": {"server": "https://k3d:6443"}}],
+                "contexts": [
+                    {
+                        "name": KUBE_CONTEXT,
+                        "context": {"cluster": KUBE_CLUSTER, "user": KUBE_USER},
+                    }
+                ],
+                "users": [{"name": KUBE_USER, "user": {"token": "lab"}}],
+                "current-context": KUBE_CONTEXT,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def write_target(current: str) -> Path:
+        target = tmp_path / f"kube-{current}" / "config"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            yaml.safe_dump(
+                {
+                    "apiVersion": "v1",
+                    "kind": "Config",
+                    "clusters": [{"name": "gke", "cluster": {"server": "https://gke:6443"}}],
+                    "contexts": [
+                        {"name": "gke", "context": {"cluster": "gke", "user": "gke-user"}}
+                    ],
+                    "users": [{"name": "gke-user", "user": {"token": "abc"}}],
+                    "current-context": current,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return target
+
+    # First `up` saves the user's real context; a second `up` must not overwrite it.
+    target = write_target("gke")
+    lab_cluster.configure_default_kubeconfig(paths, target=target)
+    assert paths.previous_context.read_text(encoding="utf-8").strip() == "gke"
+    assert paths.previous_context.stat().st_mode & 0o777 == 0o600
+    lab_cluster.configure_default_kubeconfig(paths, target=target)
+    assert paths.previous_context.read_text(encoding="utf-8").strip() == "gke"
+
+    # `down` restores 'gke' instead of leaving an empty current-context.
+    assert lab_cluster.remove_default_kubeconfig(paths, target=target) is True
+    restored = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert restored["current-context"] == "gke"
+    assert [c["name"] for c in restored["contexts"]] == ["gke"]
+    assert not paths.previous_context.exists()
+
+    # Saved context deleted by hand: fall back to an empty current-context.
+    stale = write_target("gke")
+    lab_cluster.configure_default_kubeconfig(paths, target=stale)
+    assert paths.previous_context.exists()
+    config = yaml.safe_load(stale.read_text(encoding="utf-8"))
+    config["contexts"] = [item for item in config["contexts"] if item["name"] != "gke"]
+    stale.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert lab_cluster.remove_default_kubeconfig(paths, target=stale) is True
+    assert yaml.safe_load(stale.read_text(encoding="utf-8"))["current-context"] == ""
 
 
 def test_write_and_remove_env_file_preserves_other_entries(tmp_path: Path) -> None:

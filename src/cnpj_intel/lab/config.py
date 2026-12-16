@@ -67,6 +67,8 @@ class LabPaths:
     argo_cache: Path
     alerts_log: Path
 
+    previous_context: Path
+
     @classmethod
     def from_root(cls, root: Path | None = None) -> LabPaths:
         """Build LabPaths anchored at the given or discovered repository root."""
@@ -89,6 +91,7 @@ class LabPaths:
             git_origin_repo=git_origin_dir / "repo.git",
             argo_cache=local_dir / "argo" / "cache",
             alerts_log=local_dir / "alerts" / "alertas.log",
+            previous_context=local_dir / "kubectl-previous-context",
         )
 
     @property
