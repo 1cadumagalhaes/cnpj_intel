@@ -8,8 +8,10 @@ import typer
 
 from cnpj_intel.lab.cluster import (
     build_and_push_image,
+    configure_default_kubeconfig,
     delete_cluster,
     ensure_cluster,
+    remove_default_kubeconfig,
     sync_git_bundle,
     verify_kubeconfig,
 )
@@ -84,6 +86,10 @@ def up(
         bool,
         typer.Option("--skip-build", help="Pular build/push da imagem Airflow ao subir."),
     ] = False,
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", "-v", help="Transmitir em tempo real a saída do k3d."),
+    ] = False,
 ) -> None:
     """Executar preflight, garantir cluster k3d isolado e implantar os módulos selecionados."""
     paths = LabPaths.from_root()
@@ -93,11 +99,15 @@ def up(
         raise typer.Exit(code=1)
 
     try:
-        ensure_cluster(paths)
+        ensure_cluster(paths, verbose=verbose)
         deployed = deploy_modules(paths, modules, git_bundle=git_bundle, skip_build=skip_build)
+        default_kubeconfig = configure_default_kubeconfig(paths)
     except LabError as exc:
         _fail(exc)
-    typer.echo(f"Lab pronto ({', '.join(deployed)}). Kubeconfig: {paths.kubeconfig}")
+    typer.echo(
+        f"Lab pronto ({', '.join(deployed)}). Kubeconfig: {paths.kubeconfig} | "
+        f"Contexto kubectl: {KUBE_CONTEXT} ({default_kubeconfig})"
+    )
 
 
 @app.command("down")
@@ -111,9 +121,35 @@ def down(
     paths = LabPaths.from_root()
     try:
         delete_cluster(paths, force=force)
+        removed_context = remove_default_kubeconfig()
     except LabError as exc:
         _fail(exc)
-    typer.echo("Cluster e segredos locais removidos.")
+    suffix = f" Contexto kubectl '{KUBE_CONTEXT}' removido." if removed_context else ""
+    typer.echo(f"Cluster e segredos locais removidos.{suffix}")
+
+
+@app.command("kubectl-setup")
+def kubectl_setup() -> None:
+    """Adicionar/atualizar o contexto k3d-cnpj-intel no kubeconfig padrão do kubectl."""
+    paths = LabPaths.from_root()
+    try:
+        target = configure_default_kubeconfig(paths)
+    except LabError as exc:
+        _fail(exc)
+    typer.echo(f"Contexto kubectl '{KUBE_CONTEXT}' configurado em {target}")
+
+
+@app.command("kubectl-remove")
+def kubectl_remove() -> None:
+    """Remover cluster/contexto/usuário k3d-cnpj-intel do kubeconfig padrão do kubectl."""
+    try:
+        removed = remove_default_kubeconfig()
+    except LabError as exc:
+        _fail(exc)
+    if removed:
+        typer.echo(f"Contexto kubectl '{KUBE_CONTEXT}' removido do kubeconfig padrão.")
+    else:
+        typer.echo(f"Contexto kubectl '{KUBE_CONTEXT}' não encontrado no kubeconfig padrão.")
 
 
 @app.command("build-image")
