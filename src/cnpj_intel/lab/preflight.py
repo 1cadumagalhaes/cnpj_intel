@@ -19,11 +19,25 @@ CheckStatus = Literal["ok", "warn", "fail"]
 REQUIRED_BINARIES: tuple[str, ...] = ("docker", "k3d", "kubectl", "helm", "git")
 WSL_WINDOWS_SENSITIVE: frozenset[str] = frozenset({"docker", "kubectl", "helm", "k3d"})
 DEFAULT_PORTS: tuple[int, ...] = (18080, 18081, 13000, 19090, 5111)
-DBT_FUSION_INSTALL_CMD = (
-    "curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh "
-    "| bash -s -- --update --version 2.0.18"
+K8S_TOOLS_INSTALL_HINT = (
+    "bash tools/wsl/02-install-k8s-tools.sh (kubectl, k3d, helm, kubeconform -> ~/.local/bin)"
 )
-# dbt Fusion preview builds print "dbt-fusion <ver>"; 2.0 GA prints "dbt 2.0.x".
+DBT_FUSION_INSTALL_HINT = (
+    "bash tools/wsl/03-install-python-dbt.sh (uv, Python 3.13, dbt Fusion 2.0.18)"
+)
+AUDIT_HINT = "bash tools/wsl/install-all.sh --check-only"
+BINARY_INSTALL_HINTS: dict[str, str] = {
+    "docker": (
+        "Docker Desktop for Windows with 'Use the WSL 2 based engine' + WSL integration "
+        "(see tools/wsl/README.md), or Docker Engine inside WSL2"
+    ),
+    "git": "bash tools/wsl/01-base-apt.sh (apt: git, gh, jq, make + inotify limits)",
+    "k3d": K8S_TOOLS_INSTALL_HINT,
+    "kubectl": K8S_TOOLS_INSTALL_HINT,
+    "helm": K8S_TOOLS_INSTALL_HINT,
+}
+# Accepts both the dbt Fusion branding (`dbt-fusion 2.0.x`) and the 2.x GA output (`dbt 2.0.18`),
+# while rejecting dbt-core builds (`Core:\n  - installed: 1.x`) and 1.x output.
 _DBT_FUSION_VERSION_RE = re.compile(r"(?i)(dbt-fusion|\bdbt\s+2\.)")
 MIN_DOCKER_MEM_GIB = 6.0
 
@@ -84,7 +98,10 @@ def check_binaries(
                 CheckResult(
                     name=f"bin:{binary}",
                     status="fail",
-                    detail=f"Required binary '{binary}' not found in PATH or ~/.local/bin",
+                    detail=(
+                        f"Required binary '{binary}' not found in PATH or ~/.local/bin. "
+                        f"Install: {BINARY_INSTALL_HINTS.get(binary, K8S_TOOLS_INSTALL_HINT)}"
+                    ),
                 )
             )
             continue
@@ -111,7 +128,10 @@ def check_binaries(
             CheckResult(
                 name="bin:kubeconform",
                 status="warn",
-                detail="Optional 'kubeconform' not found; local CRD validation skipped.",
+                detail=(
+                    "Optional 'kubeconform' not found; local Kubernetes manifest schema "
+                    f"validation skipped. Install: {K8S_TOOLS_INSTALL_HINT}"
+                ),
             )
         )
 
@@ -121,13 +141,13 @@ def check_binaries(
             CheckResult(
                 name="bin:dbt",
                 status="warn",
-                detail=f"Optional 'dbt' not found. Install dbt-fusion: {DBT_FUSION_INSTALL_CMD}",
+                detail=f"Optional 'dbt' not found. Install: {DBT_FUSION_INSTALL_HINT}",
             )
         )
     else:
         proc = runner([dbt_path, "--version"], check=False, timeout=15)
         output = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
-        if proc.returncode == 0 and bool(_DBT_FUSION_VERSION_RE.search(output)):
+        if proc.returncode == 0 and _DBT_FUSION_VERSION_RE.search(output):
             first_line = output.splitlines()[0] if output else "dbt-fusion"
             results.append(
                 CheckResult(name="bin:dbt", status="ok", detail=f"{dbt_path} ({first_line})")
@@ -139,7 +159,7 @@ def check_binaries(
                     status="warn",
                     detail=(
                         f"'dbt' found at {dbt_path} but dbt-fusion was not detected. "
-                        f"Install dbt-fusion: {DBT_FUSION_INSTALL_CMD}"
+                        f"Install: {DBT_FUSION_INSTALL_HINT}"
                     ),
                 )
             )
@@ -363,6 +383,8 @@ def format_preflight_human(results: list[CheckResult]) -> str:
     warn_count = sum(1 for item in results if item.status == "warn")
     fail_count = sum(1 for item in results if item.status == "fail")
     lines.append(f"Summary: {ok_count} ok, {warn_count} warn, {fail_count} fail")
+    if fail_count or warn_count:
+        lines.append(f"Next: install/repair the WSL2 toolchain, then re-run. Audit: {AUDIT_HINT}")
     return "\n".join(lines)
 
 

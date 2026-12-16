@@ -24,6 +24,9 @@ O `uv run cnpj-lab preflight` verifica tudo isso para você:
 - memória do daemon Docker, com a recomendação de `.wslconfig` (`memory=8GB`);
 - limites de `inotify` e as portas locais livres.
 
+Se algo faltar, instale tudo pelo próprio repositório: `bash tools/wsl/install-all.sh`
+(ou audite sem alterar nada com `bash tools/wsl/install-all.sh --check-only`).
+
 ## Primeiro uso
 
 ```bash
