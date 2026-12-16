@@ -9,11 +9,18 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
+from cnpj_intel.lab import cluster as lab_cluster
 from cnpj_intel.lab import deploy as lab_deploy
 from cnpj_intel.lab import smoke as lab_smoke
 from cnpj_intel.lab.cluster import render_k3d_config
-from cnpj_intel.lab.config import LabError, LabPaths, repo_identity
+from cnpj_intel.lab.config import (
+    KUBE_CONTEXT,
+    LabError,
+    LabPaths,
+    repo_identity,
+)
 from cnpj_intel.lab.deploy import VALID_MODULES, deploy_airflow, resolve_modules
 from cnpj_intel.lab.preflight import (
     check_binaries,
@@ -197,6 +204,91 @@ def test_repo_identity_and_render_k3d_config(tmp_path: Path) -> None:
     bad_template.write_text("kind: Simple\n", encoding="utf-8")
     with pytest.raises(LabError, match="Expected placeholder"):
         render_k3d_config(bad_template, output, tmp_path, dags_dir, git_dir, rid)
+
+
+def test_normalize_merge_and_remove_default_kubeconfig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = yaml.safe_dump(
+        {
+            "apiVersion": "v1",
+            "kind": "Config",
+            "clusters": [
+                {
+                    "name": "weird-cluster",
+                    "cluster": {"server": "https://0.0.0.0:12345"},
+                }
+            ],
+            "contexts": [
+                {
+                    "name": "weird-context",
+                    "context": {"cluster": "weird-cluster", "user": "weird-user"},
+                }
+            ],
+            "users": [
+                {
+                    "name": "weird-user",
+                    "user": {"client-certificate-data": "cert", "client-key-data": "key"},
+                }
+            ],
+            "current-context": "weird-context",
+        }
+    )
+    normalized = yaml.safe_load(lab_cluster._normalize_kubeconfig(raw))
+    assert normalized["current-context"] == KUBE_CONTEXT
+    assert [c["name"] for c in normalized["clusters"]] == ["k3d-cnpj-intel"]
+    assert [c["name"] for c in normalized["contexts"]] == [KUBE_CONTEXT]
+    assert [u["name"] for u in normalized["users"]] == ["admin@k3d-cnpj-intel"]
+    assert normalized["contexts"][0]["context"] == {
+        "cluster": "k3d-cnpj-intel",
+        "user": "admin@k3d-cnpj-intel",
+    }
+
+    paths = LabPaths.from_root(tmp_path)
+    paths.kubeconfig.parent.mkdir(parents=True)
+    paths.kubeconfig.write_text(yaml.safe_dump(normalized), encoding="utf-8")
+    monkeypatch.setattr(lab_cluster, "verify_kubeconfig", lambda _kc: None)
+
+    target = tmp_path / "kube" / "config"
+    target.parent.mkdir()
+    target.write_text(
+        yaml.safe_dump(
+            {
+                "apiVersion": "v1",
+                "kind": "Config",
+                "clusters": [{"name": "other", "cluster": {"server": "https://other:6443"}}],
+                "contexts": [
+                    {"name": "other", "context": {"cluster": "other", "user": "other-user"}}
+                ],
+                "users": [{"name": "other-user", "user": {"token": "abc"}}],
+                "current-context": "other",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    written = lab_cluster.configure_default_kubeconfig(paths, target=target)
+    assert written == target
+    merged = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert merged["current-context"] == KUBE_CONTEXT
+    assert [c["name"] for c in merged["clusters"]] == ["other", "k3d-cnpj-intel"]
+    assert [c["name"] for c in merged["contexts"]] == ["other", KUBE_CONTEXT]
+    assert [u["name"] for u in merged["users"]] == ["other-user", "admin@k3d-cnpj-intel"]
+    assert target.stat().st_mode & 0o777 == 0o600
+
+    lab_cluster.configure_default_kubeconfig(paths, target=target)
+    merged_again = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert len(merged_again["clusters"]) == 2
+    assert len(merged_again["contexts"]) == 2
+    assert len(merged_again["users"]) == 2
+
+    assert lab_cluster.remove_default_kubeconfig(target=target) is True
+    cleaned = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert cleaned["current-context"] == ""
+    assert [c["name"] for c in cleaned["clusters"]] == ["other"]
+    assert [c["name"] for c in cleaned["contexts"]] == ["other"]
+    assert [u["name"] for u in cleaned["users"]] == ["other-user"]
+    assert lab_cluster.remove_default_kubeconfig(target=target) is False
 
 
 def test_secrets_generation_and_payload_builders(tmp_path: Path) -> None:
