@@ -60,6 +60,8 @@ class LabPaths:
     git_origin_dir: Path
     git_origin_repo: Path
 
+    previous_context: Path
+
     @classmethod
     def from_root(cls, root: Path | None = None) -> LabPaths:
         """Build LabPaths anchored at the given or discovered repository root."""
@@ -80,6 +82,7 @@ class LabPaths:
             helm_data=helm_dir / "data",
             git_origin_dir=git_origin_dir,
             git_origin_repo=git_origin_dir / "repo.git",
+            previous_context=local_dir / "kubectl-previous-context",
         )
 
     @property
