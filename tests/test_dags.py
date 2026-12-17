@@ -237,8 +237,12 @@ def test_airflow_dagbag_parses_all_dags_cleanly(monkeypatch: pytest.MonkeyPatch)
     assert ingest_task.max_active_tis_per_dag == 2
 
     # Native Airflow 3 Backfill (`airflow backfill create`, UI Backfill) needs a real timetable.
-    assert getattr(pipeline_dag, "schedule", None) == "@monthly"
+    # The cron timezone matches the UI default so picking full local months includes the right
+    # monthly tick instead of dropping the first month and pulling in the next one.
+    assert isinstance(getattr(pipeline_dag, "schedule", None), CronTriggerTimetable)
     assert isinstance(pipeline_dag.timetable, CronTriggerTimetable)
+    assert pipeline_dag.timetable.expression == "0 0 1 * *"
+    assert pipeline_dag.timetable.timezone == "America/Sao_Paulo"
     # Backfill must never fan out into concurrent runs: parallel `dbt build` runs collide on
     # PostgreSQL table-rename DDL, and catchup from 2025-01-01 would flood the cluster.
     assert pipeline_dag.catchup is False

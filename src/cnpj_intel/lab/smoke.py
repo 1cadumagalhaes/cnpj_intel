@@ -347,8 +347,10 @@ def run_native_backfill(
         dag_id,
         "--from-date",
         f"{start_date.isoformat()}T00:00:00Z",
+        # The monthly schedule ticks at America/Sao_Paulo midnight (03:00 UTC),
+        # so the inclusive end date must cover the rest of that UTC day.
         "--to-date",
-        f"{end_date.isoformat()}T00:00:00Z",
+        f"{end_date.isoformat()}T23:59:59Z",
         "--reprocess-behavior",
         reprocess_behavior,
         "--max-active-runs",
