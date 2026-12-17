@@ -15,6 +15,7 @@ from types import ModuleType
 import cosmos.settings
 import pytest
 from airflow.dag_processing.dagbag import DagBag
+from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator
 from airflow.sdk.definitions.timetables.trigger import CronTriggerTimetable
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -254,8 +255,13 @@ def test_airflow_dagbag_parses_all_dags_cleanly(monkeypatch: pytest.MonkeyPatch)
     audit_dag = bag.dags["cnpj_isolated_audit"]
     assert {"isolated_stdlib_audit", "isolated_node_audit"} <= set(audit_dag.task_ids)
     node_audit_task = audit_dag.get_task("isolated_node_audit")
+    assert isinstance(node_audit_task, KubernetesPodOperator)
+    assert node_audit_task.image is not None
     assert node_audit_task.image.startswith("node:22-slim@sha256:")
-    assert node_audit_task.container_resources.requests["cpu"] == "50m"
+    resources = node_audit_task.container_resources
+    assert resources is not None
+    assert resources.requests is not None
+    assert resources.requests["cpu"] == "50m"
 
     publish_task = pipeline_dag.get_task("publish_mart_asset")
     outlet_uris = [getattr(outlet, "uri", None) for outlet in publish_task.outlets]
