@@ -113,6 +113,20 @@ def deploy_airflow(
     for name, data in build_airflow_secrets(secrets).items():
         apply_k8s_secret(paths.kubeconfig, KUBE_CONTEXT, "airflow", name, data)
 
+    # Job.spec.template é imutável: remove o Job de migração da release anterior
+    # para evitar "field is immutable" quando a tag da imagem muda entre upgrades.
+    _kubectl(
+        paths,
+        [
+            "-n",
+            "airflow",
+            "delete",
+            "job",
+            "airflow-run-airflow-migrations",
+            "--ignore-not-found",
+        ],
+    )
+
     helm_env = _helm_env(paths)
     try:
         run_cmd(
