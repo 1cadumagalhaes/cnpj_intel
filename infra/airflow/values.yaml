@@ -10,6 +10,13 @@ labels:
   app.kubernetes.io/part-of: cnpj-intel
   app.kubernetes.io/owner: cnpj-intel
 
+airflowLocalSettings: |-
+  # Preload kubernetes.client at startup so lazy POD deserialization in the API server
+  # never depends on a concurrent first import of the kubernetes package.
+  import kubernetes.client  # noqa: F401
+
+  __all__: list[str] = []
+
 images:
   airflow:
     repository: k3d-cnpj-registry.localhost:5111/cnpj-intel-airflow
