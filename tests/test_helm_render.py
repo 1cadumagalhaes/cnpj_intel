@@ -26,6 +26,8 @@ NAMESPACE = "airflow"
 BUNDLE_STORAGE_PATH = "/opt/airflow/dag_bundles"
 DAGS_PATH = "/opt/airflow/dags"
 GIT_REPO_PATH = "/var/lib/cnpj-git"
+SHARED_LOGS_PATH = "/var/lib/cnpj-git/logs"
+LOGS_MOUNT_PATH = "/opt/airflow/logs-shared"
 IMAGE_REPOSITORY = "k3d-cnpj-registry.localhost:5111/cnpj-intel-airflow"
 
 
@@ -126,6 +128,12 @@ def _mounted_paths(pod: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {mount["mountPath"]: mount for mount in pod["spec"]["containers"][0]["volumeMounts"]}
 
 
+def _logging_config(cfg: str) -> dict[str, str]:
+    parser = configparser.RawConfigParser(strict=False)
+    parser.read_string(cfg)
+    return dict(parser.items("logging"))
+
+
 def _bundle_list(dag_processor: dict[str, str]) -> list[dict[str, Any]]:
     bundles = json.loads(dag_processor["dag_bundle_config_list"])
     assert isinstance(bundles, list)
@@ -156,14 +164,19 @@ def test_base_values_declares_chart_native_bundles() -> None:
 def test_base_values_bounds_bundle_storage() -> None:
     values = _load_values(BASE_VALUES)
 
+    assert values["config"]["logging"]["base_log_folder"] == LOGS_MOUNT_PATH
+
     volumes = _volumes(values)
     assert volumes["dag-bundles"]["emptyDir"]["sizeLimit"] == "1Gi"
     assert volumes["cnpj-dags"]["hostPath"]["path"] == "/var/lib/cnpj-dags"
+    assert volumes["cnpj-logs"]["hostPath"]["path"] == SHARED_LOGS_PATH
+    assert volumes["cnpj-logs"]["hostPath"]["type"] == "Directory"
 
     mounts = {mount["name"]: mount for mount in values["volumeMounts"]}
     assert mounts["dag-bundles"]["mountPath"] == BUNDLE_STORAGE_PATH
     assert mounts["cnpj-dags"]["mountPath"] == DAGS_PATH
     assert mounts["cnpj-dags"]["readOnly"] is True
+    assert mounts["cnpj-logs"]["mountPath"] == LOGS_MOUNT_PATH
 
 
 def test_git_bundle_values_replaces_folder_bundle() -> None:
@@ -204,11 +217,13 @@ def test_git_bundle_values_keeps_bounded_bundle_storage() -> None:
     volumes = _volumes(values)
     assert volumes["cnpj-git"]["hostPath"]["path"] == GIT_REPO_PATH
     assert volumes["dag-bundles"]["emptyDir"]["sizeLimit"] == "1Gi"
+    assert volumes["cnpj-logs"]["hostPath"]["path"] == SHARED_LOGS_PATH
 
     mounts = {mount["name"]: mount for mount in values["volumeMounts"]}
     assert mounts["cnpj-git"]["mountPath"] == GIT_REPO_PATH
     assert mounts["cnpj-git"]["readOnly"] is True
     assert mounts["dag-bundles"]["mountPath"] == BUNDLE_STORAGE_PATH
+    assert mounts["cnpj-logs"]["mountPath"] == LOGS_MOUNT_PATH
 
 
 def test_base_render_config_exposes_folder_bundle() -> None:
@@ -269,3 +284,23 @@ def test_git_bundle_render_worker_pod_mounts_git_repo_and_bundle_storage() -> No
     )
     env = {item["name"]: item.get("value") for item in pod["spec"]["containers"][0]["env"]}
     assert env["GIT_CONFIG_GLOBAL"] == "/opt/airflow/config/gitconfig"
+
+
+def test_render_shared_logs_for_api_server_and_workers() -> None:
+    docs = _render(BASE_VALUES, GIT_BUNDLE_VALUES)
+    assert _logging_config(_airflow_cfg(docs))["base_log_folder"] == LOGS_MOUNT_PATH
+
+    api_server = _find(docs, kind="Deployment", name="airflow-api-server")
+    api_mounts = {
+        mount["mountPath"]: mount
+        for mount in api_server["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+    }
+    assert api_mounts[LOGS_MOUNT_PATH]["name"] == "cnpj-logs"
+    api_volumes = _volumes(api_server["spec"]["template"])
+    assert api_volumes["cnpj-logs"]["hostPath"]["path"] == SHARED_LOGS_PATH
+
+    worker = _pod_template(docs)
+    worker_mounts = _mounted_paths(worker)
+    assert worker_mounts[LOGS_MOUNT_PATH]["name"] == "cnpj-logs"
+    worker_volumes = _volumes(worker)
+    assert worker_volumes["cnpj-logs"]["hostPath"]["path"] == SHARED_LOGS_PATH
