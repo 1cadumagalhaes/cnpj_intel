@@ -565,6 +565,10 @@ def ensure_cluster(paths: LabPaths, *, verbose: bool = False) -> None:
     paths.git_origin_dir.mkdir(parents=True, exist_ok=True)
     parent_mode = paths.git_origin_dir.stat().st_mode
     paths.git_origin_dir.chmod(stat.S_IMODE(parent_mode) | stat.S_IROTH | stat.S_IXOTH)
+    # Airflow escreve logs como UID 50000 em /var/lib/cnpj-git/logs (mount k3d compartilhado).
+    shared_logs_dir = paths.git_origin_dir / "logs"
+    shared_logs_dir.mkdir(parents=True, exist_ok=True)
+    shared_logs_dir.chmod(0o777)
 
     head_check = run_cmd(
         ["git", "-C", str(paths.root), "rev-parse", "--verify", "HEAD^{commit}"],

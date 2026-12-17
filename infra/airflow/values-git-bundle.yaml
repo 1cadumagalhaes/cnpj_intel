@@ -58,9 +58,15 @@ volumes:
   - name: dag-bundles
     emptyDir:
       sizeLimit: 1Gi
+  - name: cnpj-logs
+    hostPath:
+      path: /var/lib/cnpj-git/logs
+      type: Directory
 volumeMounts:
   - name: cnpj-git
     mountPath: /var/lib/cnpj-git
     readOnly: true
   - name: dag-bundles
     mountPath: /opt/airflow/dag_bundles
+  - name: cnpj-logs
+    mountPath: /opt/airflow/logs-shared
