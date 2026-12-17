@@ -6,6 +6,7 @@ __pycache__/
 /dbt/target/
 /dbt/logs/
 /dbt/dbt_packages/
+/.zed/
 
 # Dados baixados e artefatos de execução do laboratório.
 *.zip
