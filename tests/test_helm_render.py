@@ -188,6 +188,11 @@ def test_git_bundle_values_replaces_folder_bundle() -> None:
             "https://github.com/1cadumagalhaes/cnpj_intel/tree/{version}/{subdir}"
         ),
     }
+    assert values["dagProcessor"]["env"] == [
+        {"name": "GIT_CONFIG_GLOBAL", "value": "/opt/airflow/config/gitconfig"},
+    ]
+    gitconfig = values["extraConfigMaps"]["airflow-git-safe-directory"]["data"]
+    assert f"directory = {GIT_REPO_PATH}/repo.git" in gitconfig
 
 
 def test_git_bundle_values_keeps_bounded_bundle_storage() -> None:
