@@ -637,7 +637,7 @@ def test_run_native_backfill_dry_run_skips_unpause_and_polling(
     assert len(calls) == 1
     assert calls[0][:2] == ["backfill", "create"]
     assert "2026-09-01T00:00:00Z" in calls[0]
-    assert "2026-10-01T00:00:00Z" in calls[0]
+    assert "2026-10-01T23:59:59Z" in calls[0]
     assert "--dry-run" in calls[0]
     assert "--dag-run-conf" in calls[0]
     assert "--run-on-latest-version" not in calls[0]
