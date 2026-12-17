@@ -246,7 +246,10 @@ def test_airflow_dagbag_parses_all_dags_cleanly(monkeypatch: pytest.MonkeyPatch)
     assert "backfill" in pipeline_dag.tags
 
     audit_dag = bag.dags["cnpj_isolated_audit"]
-    assert "isolated_stdlib_audit" in audit_dag.task_ids
+    assert {"isolated_stdlib_audit", "isolated_node_audit"} <= set(audit_dag.task_ids)
+    node_audit_task = audit_dag.get_task("isolated_node_audit")
+    assert node_audit_task.image.startswith("node:22-slim@sha256:")
+    assert node_audit_task.container_resources.requests["cpu"] == "50m"
 
     # Aula comparison DAGs are teaching material: manual/backfill only, never auto-scheduled.
     taskflow_comparison_dag = bag.dags["exemplo_basico_taskflow"]
