@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from airflow.sdk import Asset, Param, dag, get_current_context, task
+from airflow.sdk import Asset, CronTriggerTimetable, Param, dag, get_current_context, task
 from cosmos import (
     DbtTaskGroup,
     ExecutionConfig,
@@ -53,6 +53,9 @@ def _resolve_dbt_executable() -> str:
 DBT_PROJECT_DIR = _resolve_dbt_dir()
 DBT_MANIFEST_PATH = DBT_PROJECT_DIR / "target" / "manifest.json"
 DBT_EXECUTABLE = _resolve_dbt_executable()
+# Match Airflow's default UI timezone so backfill dates picked in the UI
+# include the monthly tick on the 1st and exclude the following month's tick.
+PIPELINE_SCHEDULE = CronTriggerTimetable("@monthly", timezone="America/Sao_Paulo")
 # dbt 2.0 GA still ships the postgres adapter behind this flag; without it
 # `dbt parse` / `dbt ls` fail with InvalidConfig (dbt1005).
 os.environ.setdefault("DBT_ALLOW_EXPERIMENTAL_ADAPTERS", "true")
@@ -88,7 +91,7 @@ def _resolve_month(context: Any) -> str:
         "Ingest Receita CNPJ archives into PostgreSQL and build dbt Fusion marts via Cosmos."
     ),
     start_date=datetime(2025, 1, 1, tzinfo=UTC),
-    schedule="@monthly",
+    schedule=PIPELINE_SCHEDULE,
     catchup=False,
     max_active_runs=1,
     max_active_tasks=6,
