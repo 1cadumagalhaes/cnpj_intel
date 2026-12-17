@@ -119,6 +119,13 @@ def _pod_template(docs: list[dict[str, Any]]) -> dict[str, Any]:
     return pod
 
 
+def _local_settings(docs: list[dict[str, Any]]) -> str:
+    config_map = _find(docs, kind="ConfigMap", name="airflow-config")
+    settings = config_map["data"]["airflow_local_settings.py"]
+    assert isinstance(settings, str)
+    return settings
+
+
 def _volumes(pod_or_values: dict[str, Any]) -> dict[str, dict[str, Any]]:
     spec = pod_or_values.get("spec", pod_or_values)
     return {volume["name"]: volume for volume in spec["volumes"]}
@@ -284,6 +291,13 @@ def test_git_bundle_render_worker_pod_mounts_git_repo_and_bundle_storage() -> No
     )
     env = {item["name"]: item.get("value") for item in pod["spec"]["containers"][0]["env"]}
     assert env["GIT_CONFIG_GLOBAL"] == "/opt/airflow/config/gitconfig"
+
+
+def test_render_preloads_kubernetes_client_for_pod_deserialization() -> None:
+    docs = _render(BASE_VALUES, GIT_BUNDLE_VALUES)
+    settings = _local_settings(docs)
+    assert "import kubernetes.client" in settings
+    assert "__all__: list[str] = []" in settings
 
 
 def test_render_shared_logs_for_api_server_and_workers() -> None:
