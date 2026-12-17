@@ -190,11 +190,11 @@ def _load_pipeline_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 @pytest.mark.parametrize(
     ("params_month", "expected"),
-    [("", "2026-09"), ("2026-11", "2026-11")],
-    ids=["blank-month-falls-back-to-interval", "explicit-month-wins"],
+    [("", "2026-09"), (None, "2026-09"), ("2026-11", "2026-11")],
+    ids=["blank-month-falls-back-to-interval", "none-month-falls-back", "explicit-month-wins"],
 )
 def test_resolve_month_derives_backfill_month(
-    params_month: str, expected: str, monkeypatch: pytest.MonkeyPatch
+    params_month: str | None, expected: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     module = _load_pipeline_module(monkeypatch)
     context = {
@@ -245,6 +245,10 @@ def test_airflow_dagbag_parses_all_dags_cleanly(monkeypatch: pytest.MonkeyPatch)
     assert pipeline_dag.max_active_runs == 1
     assert getattr(pipeline_dag, "rerun_with_latest_version", None) is False
     assert "backfill" in pipeline_dag.tags
+    # Airflow's UI flexible form treats non-nullable params with an empty value as required.
+    month_param = pipeline_dag.params.get_param("month")
+    assert month_param.value is None
+    assert month_param.schema["type"] == ["string", "null"]
 
     audit_dag = bag.dags["cnpj_isolated_audit"]
     assert {"isolated_stdlib_audit", "isolated_node_audit"} <= set(audit_dag.task_ids)
@@ -291,5 +295,8 @@ def test_airflow_dagbag_parses_classic_dags_cleanly(monkeypatch: pytest.MonkeyPa
     assert required_tasks.issubset(set(classic_pipeline_dag.task_ids))
     classic_ingest_task = classic_pipeline_dag.get_task("load_raw_archive")
     assert classic_ingest_task.max_active_tis_per_dag == 2
+    classic_month_param = classic_pipeline_dag.params.get_param("month")
+    assert classic_month_param.value is None
+    assert classic_month_param.schema["type"] == ["string", "null"]
 
     assert set(bag.dags["exemplo_basico_classic"].task_ids) == COMPARISON_EXAMPLE_TASK_IDS

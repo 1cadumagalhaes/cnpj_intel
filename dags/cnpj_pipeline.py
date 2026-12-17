@@ -98,7 +98,9 @@ def _resolve_month(context: Any) -> str:
     },
     on_failure_callback=log_dag_failure,
     params={
-        "month": Param("", type="string"),
+        # Nullable so the Airflow UI backfill form does not flag the empty
+        # default as a required missing value; blank falls back to the interval.
+        "month": Param(None, type=["string", "null"]),
         "mode": Param("demo", enum=["demo", "receita"]),
     },
     tags=["cnpj", "dbt-fusion", "cosmos", "kubernetes", "backfill"],
