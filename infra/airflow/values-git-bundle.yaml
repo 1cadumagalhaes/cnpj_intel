@@ -1,5 +1,13 @@
 # Overlay for local GitDagBundle from a committed bare mirror mounted on k3d nodes.
 # Replaces the `dags-folder` bundle from values.yaml to avoid duplicate dag_id collisions.
+extraConfigMaps:
+  airflow-git-safe-directory:
+    useHelmHooks: false
+    data: |
+      gitconfig: |
+        [safe]
+            directory = /var/lib/cnpj-git/repo.git
+
 dagProcessor:
   dagBundleConfigList:
     - name: cnpj-git
@@ -10,6 +18,21 @@ dagProcessor:
         repo_url: file:///var/lib/cnpj-git/repo.git
         refresh_interval: 30
         view_url_template: https://github.com/1cadumagalhaes/cnpj_intel/tree/{version}/{subdir}
+  env:
+    # O hostPath pertence ao UID do host (1000), mas o container roda como UID 50000.
+    # Git lê safe.directory do gitconfig global; GIT_CONFIG_* não é repassado ao
+    # git-upload-pack filho do clone local via file://.
+    - name: GIT_CONFIG_GLOBAL
+      value: /opt/airflow/config/gitconfig
+  extraVolumes:
+    - name: git-safe-directory
+      configMap:
+        name: airflow-git-safe-directory
+  extraVolumeMounts:
+    - name: git-safe-directory
+      mountPath: /opt/airflow/config/gitconfig
+      subPath: gitconfig
+      readOnly: true
 
 volumes:
   - name: cnpj-git
