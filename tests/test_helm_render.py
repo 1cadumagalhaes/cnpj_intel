@@ -193,6 +193,9 @@ def test_git_bundle_values_replaces_folder_bundle() -> None:
     ]
     gitconfig = values["extraConfigMaps"]["airflow-git-safe-directory"]["data"]
     assert f"directory = {GIT_REPO_PATH}/repo.git" in gitconfig
+    assert values["workers"]["kubernetes"]["env"] == [
+        {"name": "GIT_CONFIG_GLOBAL", "value": "/opt/airflow/config/gitconfig"},
+    ]
 
 
 def test_git_bundle_values_keeps_bounded_bundle_storage() -> None:
@@ -260,3 +263,9 @@ def test_git_bundle_render_worker_pod_mounts_git_repo_and_bundle_storage() -> No
     assert mounts[GIT_REPO_PATH]["readOnly"] is True
     assert mounts[BUNDLE_STORAGE_PATH]["name"] == "dag-bundles"
     assert _volumes(pod)["dag-bundles"]["emptyDir"]["sizeLimit"] == "1Gi"
+    assert mounts["/opt/airflow/config/gitconfig"]["name"] == "git-safe-directory"
+    assert _volumes(pod)["git-safe-directory"]["configMap"]["name"] == (
+        "airflow-git-safe-directory"
+    )
+    env = {item["name"]: item.get("value") for item in pod["spec"]["containers"][0]["env"]}
+    assert env["GIT_CONFIG_GLOBAL"] == "/opt/airflow/config/gitconfig"
