@@ -80,6 +80,9 @@ config:
     delete_worker_pods: 'True'
     delete_worker_pods_on_failure: 'False'
     worker_pods_creation_batch_size: '2'
+  logging:
+    # Logs compartilhados via hostPath nos nós do k3d (local-path não suporta RWX).
+    base_log_folder: /opt/airflow/logs-shared
 
 dags:
   persistence:
@@ -96,12 +99,18 @@ volumes:
   - name: dag-bundles
     emptyDir:
       sizeLimit: 1Gi
+  - name: cnpj-logs
+    hostPath:
+      path: /var/lib/cnpj-git/logs
+      type: Directory
 volumeMounts:
   - name: cnpj-dags
     mountPath: /opt/airflow/dags
     readOnly: true
   - name: dag-bundles
     mountPath: /opt/airflow/dag_bundles
+  - name: cnpj-logs
+    mountPath: /opt/airflow/logs-shared
 
 securityContexts:
   pod:
