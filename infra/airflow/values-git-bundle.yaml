@@ -34,6 +34,22 @@ dagProcessor:
       subPath: gitconfig
       readOnly: true
 
+workers:
+  kubernetes:
+    # Worker pods também inicializam o GitDagBundle no próprio emptyDir.
+    env:
+      - name: GIT_CONFIG_GLOBAL
+        value: /opt/airflow/config/gitconfig
+    extraVolumes:
+      - name: git-safe-directory
+        configMap:
+          name: airflow-git-safe-directory
+    extraVolumeMounts:
+      - name: git-safe-directory
+        mountPath: /opt/airflow/config/gitconfig
+        subPath: gitconfig
+        readOnly: true
+
 volumes:
   - name: cnpj-git
     hostPath:
