@@ -39,6 +39,35 @@ uv run cnpj-lab smoke --target all
 
 Para derrubar tudo — cluster, registry e artefatos locais — use `uv run cnpj-lab down`.
 
+## Acesso local e GitOps (Argo CD)
+
+Com o laboratório no ar (`uv run cnpj-lab up --modules all`), os serviços ficam expostos em `127.0.0.1`:
+
+| Serviço | URL local | Observações |
+|---|---|---|
+| Airflow 3 UI / API | `http://127.0.0.1:18080` | usuário `admin` |
+| WhoDB | `http://127.0.0.1:18081` | perfis `warehouse`, `airflow`, `keda_queue` |
+| Grafana | `http://127.0.0.1:13000` | usuário `admin` |
+| Prometheus | `http://127.0.0.1:19090` | métricas e regras de alerta |
+| Argo CD UI | `http://127.0.0.1:18443` | usuário `admin`; senha inicial no Secret `argocd/argocd-initial-admin-secret` |
+| Registry OCI local | `127.0.0.1:5111` | imagens do lab |
+
+```bash
+uv run cnpj-lab status                     # pods, consumo, URLs e caminhos das senhas
+uv run cnpj-lab status --show-passwords    # imprime também as senhas locais e a do admin do Argo CD
+uv run cnpj-lab tailnet                    # publica core + observability + Argo CD UI (18443) via `tailscale serve`
+uv run cnpj-lab smoke --target argo        # valida /healthz, /api/version, Applications e Workflow
+```
+
+O Argo CD `v3.6.4` é instalado no namespace `argocd` e se autogere pelo Git (App-of-Apps):
+
+- `infra/argo/argocd-ui.yaml` — ConfigMap `argocd-cmd-params-cm` (`server.insecure: "true"`) e Service `argocd-ui` (`LoadBalancer`, `8443 → 8080`), publicado em `127.0.0.1:18443` pelo mapeamento `18443:8443` do `infra/k3d/cluster.yaml`.
+- `infra/argo/root-app.yaml` — Application `cnpj-platform` que sincroniza o diretório `infra/argo/apps` do branch corrente.
+- `infra/argo/apps/project.yaml` — AppProject `cnpj-intel` com os repositórios (Git + charts Helm) e namespaces permitidos.
+- `infra/argo/apps/{warehouse,airflow,monitoring,grafana,demo}.yaml` — Applications filhas por sync-wave: `0` (`cnpj-warehouse`), `1` (`cnpj-airflow`, `cnpj-monitoring`, `cnpj-grafana`) e `2` (`cnpj-argo-demo`).
+
+O `migrateDatabaseJob` do Airflow é anotado como hook `Sync` com `BeforeHookCreation`, então cada sync do Argo CD recria o Job de migração em vez de falhar por imutabilidade.
+
 O `Makefile` é fino, só embrulha as CLIs: `setup`, `lint`, `fmt`, `typecheck`, `test`, `lock`, `check`, `lab-preflight`, `lab-up`, `lab-down`, `lab-smoke`, `lab-status` e `lab-sync-dags`. O `kubeconfig` é isolado em `.local/k3d/kubeconfig`, contexto `k3d-cnpj-intel`: seu `~/.kube/config` não é tocado.
 
 ## Stack
@@ -65,7 +94,7 @@ O `Makefile` é fino, só embrulha as CLIs: `setup`, `lint`, `fmt`, `typecheck`,
 
 - **KEDA `2.17.2`** escalando workers a partir da fila no PostgreSQL.
 - **Prometheus `v2.55.1`** + **Grafana `11.6.0`** (chart `8.11.3`), scrapeando `airflow-statsd`, `kube-state-metrics` (`kube-state-metrics.monitoring.svc:8080`) e o kubelet via proxy do API server (`kubernetes-kubelet-resource`), com alertas de CNPJ, de import de DAG e de `OOMKilled`. Três dashboards: CNPJ Mart (`/d/cnpj-demo`), **Airflow — Saúde & Execução** (`/d/airflow-health`) e **Kubernetes — Saúde do Cluster** (`/d/kubernetes-health`).
-- **Argo CD `v3.6.4`** + **Argo Workflows `v4.1.7`**.
+- **Argo CD `v3.6.4`** com UI em `http://127.0.0.1:18443` e GitOps App-of-Apps (`infra/argo/root-app.yaml` → `infra/argo/apps`) + **Argo Workflows `v4.1.7`**.
 
 ## DAGs
 
