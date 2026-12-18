@@ -9,8 +9,8 @@ metadata:
     app.kubernetes.io/managed-by: argo-workflows
 spec:
   serviceAccountName: cnpj-workflow-executor
-  entrypoint: local-proof
-  activeDeadlineSeconds: 60
+  entrypoint: cnpj-demo-dag
+  activeDeadlineSeconds: 120
   ttlStrategy:
     secondsAfterCompletion: 300
   securityContext:
@@ -19,12 +19,91 @@ spec:
     runAsGroup: 1000
     seccompProfile:
       type: RuntimeDefault
+  volumes:
+    - name: out
+      emptyDir:
+        sizeLimit: 1Mi
   templates:
-    - name: local-proof
+    - name: cnpj-demo-dag
+      dag:
+        tasks:
+          - name: verificar-empresas
+            template: emitir-contagem
+            arguments:
+              parameters:
+                - name: camada
+                  value: empresas
+                - name: total
+                  value: "1002"
+          - name: verificar-estabelecimentos
+            template: emitir-contagem
+            arguments:
+              parameters:
+                - name: camada
+                  value: estabelecimentos
+                - name: total
+                  value: "2000"
+          - name: consolidar-prova
+            dependencies:
+              - verificar-empresas
+              - verificar-estabelecimentos
+            template: validar-consolidacao
+            arguments:
+              parameters:
+                - name: empresas
+                  value: "{{tasks.verificar-empresas.outputs.parameters.contagem}}"
+                - name: estabelecimentos
+                  value: "{{tasks.verificar-estabelecimentos.outputs.parameters.contagem}}"
+    - name: emitir-contagem
+      inputs:
+        parameters:
+          - name: camada
+          - name: total
       container:
         image: busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
-        command: [sh, -c]
-        args: ["printf 'argo-workflows-local-proof: ok\\n'"]
+        command: [sh, -ec]
+        args:
+          - |
+            printf '%s' '{{inputs.parameters.total}}' > /mnt/out/contagem.txt
+            printf 'etapa=%s total=%s\n' '{{inputs.parameters.camada}}' '{{inputs.parameters.total}}'
+        volumeMounts:
+          - name: out
+            mountPath: /mnt/out
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          seccompProfile:
+            type: RuntimeDefault
+          capabilities:
+            drop: [ALL]
+        resources:
+          requests:
+            cpu: 10m
+            memory: 16Mi
+          limits:
+            cpu: 100m
+            memory: 32Mi
+      outputs:
+        parameters:
+          - name: contagem
+            valueFrom:
+              path: /mnt/out/contagem.txt
+    - name: validar-consolidacao
+      inputs:
+        parameters:
+          - name: empresas
+          - name: estabelecimentos
+      container:
+        image: busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+        command: [sh, -ec]
+        args:
+          - |
+            test '{{inputs.parameters.empresas}}' = '1002'
+            test '{{inputs.parameters.estabelecimentos}}' = '2000'
+            printf 'argo-workflows-local-proof: ok (empresas=%s, estabelecimentos=%s)\n' '{{inputs.parameters.empresas}}' '{{inputs.parameters.estabelecimentos}}'
         securityContext:
           runAsNonRoot: true
           runAsUser: 1000

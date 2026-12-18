@@ -1276,14 +1276,26 @@ def test_smoke_argo_checks_ui_applications_and_workflow(
         if args[:2] == ["get", "workflow"]:
             return _proc(0, stdout="Succeeded")
         if args[:2] == ["get", "pods"]:
-            return _proc(0, stdout="smoke-wf-pod")
+            return _proc(0, stdout=pods_stdout)
         if args[0] == "logs":
-            return _proc(0, stdout="argo-workflows-local-proof: ok\n")
+            pod_name = args[3]
+            if pod_name == "smoke-wf-3":
+                return _proc(
+                    0,
+                    stdout=(
+                        "argo-workflows-local-proof: ok (empresas=1002, estabelecimentos=2000)\n"
+                    ),
+                )
+            return _proc(0, stdout=f"etapa={pod_name} total=1002\n")
         raise AssertionError(f"unexpected kubectl args: {args}")
 
+    pods_stdout = "smoke-wf-1 smoke-wf-2 smoke-wf-3"
     monkeypatch.setattr(lab_smoke, "_kubectl", fake_kubectl)
 
     summary = smoke_argo(paths)
+    assert ["logs", "-n", "argo", "smoke-wf-1", "-c", "main"] in kubectl_calls
+    assert ["logs", "-n", "argo", "smoke-wf-2", "-c", "main"] in kubectl_calls
+    assert ["logs", "-n", "argo", "smoke-wf-3", "-c", "main"] in kubectl_calls
     assert "http://127.0.0.1:18443/healthz?full=true" in urls
     assert "http://127.0.0.1:18443/api/version" in urls
     assert "http://127.0.0.1:12746/" in urls
@@ -1331,6 +1343,12 @@ def test_smoke_argo_checks_ui_applications_and_workflow(
     # aplicações faltando
     applications["items"] = applications["items"][:-1]
     with pytest.raises(LabError, match="cnpj-argo-demo"):
+        smoke_argo(paths)
+    applications["items"].append({"metadata": {"name": "cnpj-argo-demo"}})
+
+    # DAG com menos de 3 pods
+    pods_stdout = "smoke-wf-1"
+    with pytest.raises(LabError, match=">= 3 pods"):
         smoke_argo(paths)
 
 

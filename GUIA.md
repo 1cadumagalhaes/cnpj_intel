@@ -433,7 +433,7 @@ O GitOps é um **App-of-Apps**:
 
 O `migrateDatabaseJob` do Airflow leva `argocd.argoproj.io/hook: Sync` e `argocd.argoproj.io/hook-delete-policy: BeforeHookCreation`, então cada sync recria o Job de migração.
 
-Valide a saúde da UI do Argo CD, da Web UI do Argo Workflows (`12746`), as 6 Applications do App-of-Apps e execute o workflow `infra/argo/workflow-smoke.yaml` (que imprime `argo-workflows-local-proof: ok` sob `PodSecurity restricted`):
+Valide a saúde da UI do Argo CD, da Web UI do Argo Workflows (`12746`), as 6 Applications do App-of-Apps e execute o workflow `infra/argo/workflow-smoke.yaml` — um DAG de 3 etapas (`verificar-empresas` ∥ `verificar-estabelecimentos` → `consolidar-prova`) com passagem de parâmetros entre pods (`outputs.parameters`) sob `PodSecurity restricted`, imprimindo `argo-workflows-local-proof: ok`:
 
 ```bash
 uv run cnpj-lab smoke --target argo

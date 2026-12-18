@@ -247,3 +247,47 @@ def test_helm_applications_use_chart_and_values_ref(
         "ref": "values",
     }
     assert (REPO_ROOT / values_file).is_file()
+
+
+def test_workflow_smoke_is_multistep_restricted_dag() -> None:
+    (workflow,) = _load_docs("infra/argo/workflow-smoke.yaml")
+    assert workflow["apiVersion"] == "argoproj.io/v1alpha1"
+    assert workflow["kind"] == "Workflow"
+
+    spec = workflow["spec"]
+    assert spec["entrypoint"] == "cnpj-demo-dag"
+    assert spec["serviceAccountName"] == "cnpj-workflow-executor"
+
+    volumes = {vol["name"]: vol for vol in spec["volumes"]}
+    assert "out" in volumes
+    assert "emptyDir" in volumes["out"]
+
+    templates = {tmpl["name"]: tmpl for tmpl in spec["templates"]}
+    assert {"cnpj-demo-dag", "emitir-contagem", "validar-consolidacao"}.issubset(templates)
+
+    dag_tasks = {task["name"]: task for task in templates["cnpj-demo-dag"]["dag"]["tasks"]}
+    assert {"verificar-empresas", "verificar-estabelecimentos", "consolidar-prova"}.issubset(
+        dag_tasks
+    )
+    assert dag_tasks["consolidar-prova"]["dependencies"] == [
+        "verificar-empresas",
+        "verificar-estabelecimentos",
+    ]
+
+    emitir = templates["emitir-contagem"]
+    assert emitir["container"]["volumeMounts"] == [{"name": "out", "mountPath": "/mnt/out"}]
+    assert emitir["outputs"]["parameters"] == [
+        {"name": "contagem", "valueFrom": {"path": "/mnt/out/contagem.txt"}}
+    ]
+
+    expected_image = (
+        "busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+    )
+    for tmpl_name in ("emitir-contagem", "validar-consolidacao"):
+        container = templates[tmpl_name]["container"]
+        assert container["image"] == expected_image
+        sec = container["securityContext"]
+        assert sec["runAsNonRoot"] is True
+        assert sec["readOnlyRootFilesystem"] is True
+        assert sec["allowPrivilegeEscalation"] is False
+        assert sec["capabilities"]["drop"] == ["ALL"]
