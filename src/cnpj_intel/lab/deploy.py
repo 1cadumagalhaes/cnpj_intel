@@ -412,23 +412,9 @@ def deploy_argo(paths: LabPaths, secrets: Mapping[str, str] | None = None) -> No
         ["apply", "--server-side", "--force-conflicts", "-n", "argocd", "-f", str(argocd_manifest)],
         timeout=180,
     )
-    _kubectl(paths, ["apply", "-f", str(paths.root / "infra/argo/argocd-ui.yaml")])
-    _kubectl(paths, ["-n", "argocd", "rollout", "restart", "deployment/argocd-server"])
-    _kubectl(
-        paths,
-        [
-            "apply",
-            "--server-side",
-            "--force-conflicts",
-            "-n",
-            "argo",
-            "-f",
-            str(workflows_manifest),
-        ],
-        timeout=180,
-    )
-    _kubectl(paths, ["apply", "-f", str(paths.root / "infra/argo/executor-rbac.yaml")])
-
+    # A espera precisa vir antes de aplicar a UI e de reiniciar o argocd-server:
+    # com dois pods subindo em paralelo, argocd-server e argocd-secret disputam a
+    # inicialização e a senha bcrypt de admin diverge do initial-admin-secret.
     _kubectl(
         paths,
         [
@@ -444,6 +430,32 @@ def deploy_argo(paths: LabPaths, secrets: Mapping[str, str] | None = None) -> No
     )
     _rollout_status(paths, "argocd", "deployment/argocd-server")
     _rollout_status(paths, "argocd", "statefulset/argocd-application-controller")
+    _kubectl(
+        paths,
+        [
+            "apply",
+            "--server-side",
+            "--force-conflicts",
+            "-f",
+            str(paths.root / "infra/argo/argocd-ui.yaml"),
+        ],
+    )
+    _kubectl(paths, ["-n", "argocd", "rollout", "restart", "deployment/argocd-server"])
+    _rollout_status(paths, "argocd", "deployment/argocd-server")
+    _kubectl(
+        paths,
+        [
+            "apply",
+            "--server-side",
+            "--force-conflicts",
+            "-n",
+            "argo",
+            "-f",
+            str(workflows_manifest),
+        ],
+        timeout=180,
+    )
+    _kubectl(paths, ["apply", "-f", str(paths.root / "infra/argo/executor-rbac.yaml")])
     _kubectl(
         paths,
         ["wait", "--for=condition=Available", "deployment", "--all", "-n", "argo", "--timeout=5m"],
