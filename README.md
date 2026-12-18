@@ -66,25 +66,6 @@ O `postgres-exporter` (`v0.17.1`, `quay.io/prometheuscommunity/postgres-exporter
 - Alertas em `cnpj-platform`: `PostgresExporterDown` (`critical`) e `PostgresConnectionsHigh` (`warning`).
 - Dashboard `/d/postgres-health` — **PostgreSQL — Saúde & Warehouse** (USE + tamanho e saúde por banco).
 
-### DAGs de diagnóstico de erros (`dags/erros/`)
-
-A pasta `dags/erros/` reúne cinco DAGs didáticas (todas com `schedule=None`, `catchup=False`, `is_paused_upon_creation=True` e a tag `diagnostico`) para reproduzir falhas comuns no Kubernetes e no Airflow:
-
-| DAG | Falha simulada | Como observar |
-|---|---|---|
-| `diagnostico_oom` | aloca blocos de 8 MiB até estourar `limits.memory=64Mi` | `OOMKilled` no `kubectl describe pod`, exit code 137 e alerta `KubernetesContainerOomKilled` |
-| `diagnostico_erro_codigo` | schema drift em `Estabelecimentos0.zip` (`retries=1` e `on_failure_callback`) | task `failed` após retry e log seguro só com IDs/tipo da exceção; `corrigir_dados=True` conclui com sucesso |
-| `diagnostico_timeout` | consulta lenta de 45s contra `execution_timeout=15s` | `AirflowTaskTimeout` imediato (`retries=0`); `duracao_segundos=5` conclui dentro do limite |
-| `diagnostico_pod_k8s` | imagem `cnpj-intel-imagem-inexistente:v999` inexistente | `ImagePullBackOff`/`ErrImagePull` e falha após `startup_timeout_seconds=45` |
-| `diagnostico_import_error` | import de módulo inexistente no parsing, só quando `CNPJ_SIMULAR_IMPORT_ERROR=1` | DAG some da UI e o erro aparece em `import_errors`/`AirflowDagImportErrors` |
-
-As duas DAGs que sobem Pods usam `on_finish_action="keep_pod"` para preservar o pod e permitir o `kubectl describe`. Para ligar e desligar o erro de import no Dag Processor:
-
-```bash
-kubectl -n airflow set env deploy/airflow-dag-processor CNPJ_SIMULAR_IMPORT_ERROR=1
-kubectl -n airflow set env deploy/airflow-dag-processor CNPJ_SIMULAR_IMPORT_ERROR-
-```
-
 ### GitOps com Argo CD (App-of-Apps)
 
 O Argo CD `v3.6.4` é instalado no namespace `argocd` e se autogere pelo Git (App-of-Apps):
@@ -135,6 +116,23 @@ Cinco DAGs, todas escritas só com o Task SDK (`@dag` / `@task` / `@task.kuberne
 | `cnpj_pipeline` | mapeamento dinâmico do mês → `DbtTaskGroup` (Cosmos WATCHER) → `publish_mart_asset` |
 | `cnpj_mart_metrics` | agendada pelo Asset, emite as métricas do mart |
 | `cnpj_isolated_audit` | `@task.kubernetes` em imagem `python:3.13-slim` isolada |
+
+Em `dags/erros/` ficam cinco DAGs didáticas de diagnóstico, todas pausadas por padrão e sem schedule:
+
+| DAG | Falha simulada | Como observar |
+|---|---|---|
+| `diagnostico_oom` | aloca blocos de 8 MiB até estourar `limits.memory=64Mi` | `OOMKilled` no `kubectl describe pod`, exit code 137 e alerta `KubernetesContainerOomKilled` |
+| `diagnostico_erro_codigo` | schema drift em `Estabelecimentos0.zip` (`retries=1` e `on_failure_callback`) | task `failed` após retry e log seguro só com IDs/tipo da exceção; `corrigir_dados=True` conclui com sucesso |
+| `diagnostico_timeout` | consulta lenta de 45s contra `execution_timeout=15s` | `AirflowTaskTimeout` imediato (`retries=0`); `duracao_segundos=5` conclui dentro do limite |
+| `diagnostico_pod_k8s` | imagem `cnpj-intel-imagem-inexistente:v999` inexistente | `ImagePullBackOff`/`ErrImagePull` e falha após `startup_timeout_seconds=45` |
+| `diagnostico_import_error` | import de módulo inexistente no parsing, só quando `CNPJ_SIMULAR_IMPORT_ERROR=1` | DAG some da UI e o erro aparece em `import_errors`/`AirflowDagImportErrors` |
+
+As duas DAGs que sobem Pods usam `on_finish_action="keep_pod"`. Para ligar e desligar o erro de import no Dag Processor:
+
+```bash
+kubectl -n airflow set env deploy/airflow-dag-processor CNPJ_SIMULAR_IMPORT_ERROR=1
+kubectl -n airflow set env deploy/airflow-dag-processor CNPJ_SIMULAR_IMPORT_ERROR-
+```
 
 ## Portas em `127.0.0.1`
 
