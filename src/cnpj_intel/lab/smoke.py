@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import socket
 import subprocess
 import time
 from typing import Literal
@@ -39,6 +38,14 @@ SMOKE_TARGETS: tuple[str, ...] = (
     "keda",
     "observability",
     "argo",
+)
+ARGO_APPLICATIONS: tuple[str, ...] = (
+    "cnpj-platform",
+    "cnpj-warehouse",
+    "cnpj-airflow",
+    "cnpj-monitoring",
+    "cnpj-grafana",
+    "cnpj-argo-demo",
 )
 
 
@@ -714,66 +721,41 @@ def smoke_observability(paths: LabPaths) -> str:
     )
 
 
-def _free_localhost_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def smoke_argo(paths: LabPaths) -> str:
-    """Verify Argo CD health/version over ephemeral port-forward and run Argo Workflow smoke."""
-    port = _free_localhost_port()
-    pf_cmd = [
-        "kubectl",
-        "--kubeconfig",
-        str(paths.kubeconfig),
-        "--context",
-        KUBE_CONTEXT,
-        "-n",
-        "argocd",
-        "port-forward",
-        "--address",
-        "127.0.0.1",
-        "svc/argocd-server",
-        f"{port}:443",
-    ]
-    proc = subprocess.Popen(  # noqa: S603
-        pf_cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    api_version = "unknown"
-    try:
-        # Local ephemeral port-forward to Argo CD's self-signed TLS endpoint.
-        with httpx.Client(verify=False, timeout=4.0) as client:  # noqa: S501
-            deadline = time.monotonic() + 60
-            healthy = False
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    err = (proc.stderr.read() if proc.stderr else "").strip()
-                    raise LabError(f"Argo CD port-forward exited early: {err}")
-                try:
-                    resp = client.get(f"https://127.0.0.1:{port}/healthz?full=true")
-                    if resp.status_code == 200:
-                        healthy = True
-                        break
-                except httpx.HTTPError:
-                    pass
-                time.sleep(1)
-            if not healthy:
-                raise LabError("Argo CD /healthz did not become healthy within 60s")
-            ver_resp = client.get(f"https://127.0.0.1:{port}/api/version")
-            ver_resp.raise_for_status()
-            ver_data = ver_resp.json()
-            api_version = str(ver_data.get("Version") or ver_data.get("version") or "unknown")
-    finally:
-        proc.terminate()
+    """Verify Argo CD UI 18443, App-of-Apps Applications, and run the Argo Workflow smoke."""
+    base_url = "http://127.0.0.1:18443"
+    deadline = time.monotonic() + 60
+    healthy = False
+    while time.monotonic() < deadline:
         try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+            resp = httpx.get(f"{base_url}/healthz?full=true", timeout=10.0)
+            if resp.status_code == 200:
+                healthy = True
+                break
+        except httpx.HTTPError:
+            pass
+        time.sleep(2)
+    if not healthy:
+        raise LabError("Argo CD UI /healthz did not return HTTP 200 on http://127.0.0.1:18443")
+
+    ver_resp = httpx.get(f"{base_url}/api/version", timeout=10.0)
+    ver_resp.raise_for_status()
+    ver_data = ver_resp.json()
+    api_version = str(ver_data.get("Version") or ver_data.get("version") or "unknown")
+
+    raw = _kubectl(
+        paths,
+        ["-n", "argocd", "get", "applications.argoproj.io", "-o", "json"],
+    ).stdout
+    payload = json.loads(raw or "{}")
+    names = {
+        str(item.get("metadata", {}).get("name"))
+        for item in payload.get("items", [])
+        if isinstance(item, dict)
+    }
+    missing = sorted(set(ARGO_APPLICATIONS) - names)
+    if missing:
+        raise LabError(f"Argo CD Applications missing: {missing}")
 
     created = json.loads(
         _kubectl(
@@ -827,7 +809,10 @@ def smoke_argo(paths: LabPaths) -> str:
     if "argo-workflows-local-proof: ok" not in logs:
         raise LabError(f"Expected proof line missing from {pod_name} logs: {logs!r}")
 
-    return f"argo: Argo CD {api_version} healthy; Workflow {wf_name} Succeeded (proof ok)"
+    return (
+        f"argo: Argo CD {api_version} healthy; {len(ARGO_APPLICATIONS)} Applications present; "
+        f"Workflow {wf_name} Succeeded (proof ok)"
+    )
 
 
 def run_smoke(paths: LabPaths, target: SmokeTarget = "all") -> list[str]:

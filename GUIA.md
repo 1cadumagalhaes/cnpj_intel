@@ -16,6 +16,7 @@ Quando o laboratório estiver no ar (`uv run cnpj-lab up --modules all` ou módu
 | **WhoDB (SQL UI)** | `http://127.0.0.1:18081` | Perfis pré-carregados: `warehouse`, `airflow`, `keda_queue` |
 | **Grafana** | `http://127.0.0.1:13000/d/cnpj-demo` | Usuário `admin`; senha em `.local/secrets/grafana-admin-password`. Também `/d/airflow-health` e `/d/kubernetes-health` |
 | **Prometheus** | `http://127.0.0.1:19090` | Métricas StatsD, `kube-state-metrics` e kubelet; regras de alerta de CNPJ, Airflow e Kubernetes |
+| **Argo CD UI** | `http://127.0.0.1:18443` | Usuário `admin`; senha inicial no Secret `argocd/argocd-initial-admin-secret` (impressa por `cnpj-lab status --show-passwords`) |
 | **Registry OCI local** | `127.0.0.1:5111` | Espelho interno dentro do `k3s`: `k3d-cnpj-registry.localhost:5000` |
 | **PostgreSQL interno** | `postgres.data.svc.cluster.local:5432` | Bancos isolados: `airflow`, `warehouse`, `keda_queue` |
 
@@ -23,19 +24,19 @@ Você pode listar URLs, pods, consumo e caminhos das senhas a qualquer momento c
 
 ```bash
 uv run cnpj-lab status
-# Para imprimir também os valores das senhas locais:
+# Para imprimir também os valores das senhas locais e a senha inicial do admin do Argo CD:
 uv run cnpj-lab status --show-passwords
 ```
 
 ### Acesso pela tailnet (outra máquina / navegador do Windows)
 
-Para abrir Airflow, WhoDB, Grafana e Prometheus de outro dispositivo do seu tailnet (inclusive o navegador do Windows quando o lab roda no WSL2), publique as portas com `tailscale serve` — HTTPS por porta, sem expor nada na internet:
+Para abrir Airflow, WhoDB, Grafana, Prometheus e a UI do Argo CD (`18443`) de outro dispositivo do seu tailnet (inclusive o navegador do Windows quando o lab roda no WSL2), publique as portas com `tailscale serve` — HTTPS por porta, sem expor nada na internet:
 
 ```bash
-# Cria/atualiza as exposições (idempotente) e imprime as URLs
+# Cria/atualiza as exposições (idempotente) e imprime as URLs (padrão: core,observability,argo)
 uv run cnpj-lab tailnet
 
-# Só Airflow e WhoDB, ou incluir observabilidade (padrão: core,observability)
+# Só Airflow e WhoDB
 uv run cnpj-lab tailnet --modules core
 
 # Remover as exposições
@@ -393,14 +394,14 @@ Em `dags/cnpj_mart_metrics.py`, a DAG `cnpj_mart_metrics` define `schedule=[CNPJ
 
 O repositório executa três jobs automáticos a cada `push` ou `pull_request` em `main`:
 1. **`python-and-dbt`:**
-   - Roda `uv sync --locked --all-groups` e `make check` (`ruff check .`, `ruff format --check .`, `uv run --locked ty check`, `uv run pytest -q` com **`100 passed`**, e `uv lock --check`).
+   - Roda `uv sync --locked --all-groups` e `make check` (`ruff check .`, `ruff format --check .`, `uv run --locked ty check`, `uv run pytest -q` e `uv lock --check`).
    - Instala `dbt Fusion 2.0.18` (`dbt --version` imprime `dbt 2.0.18`) e executa `dbt parse --project-dir dbt --profiles-dir dbt` com `DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true`.
 2. **`k8s-manifests`:**
    - Renderiza com `helm template` e valida com `kubeconform -strict`:
      - `apache-airflow/airflow` (`1.22.0`) com `infra/airflow/values.yaml` e com o overlay `infra/airflow/values-git-bundle.yaml`;
      - `kedacore/keda` (`2.17.2`) com `infra/keda/values.yaml`;
      - `grafana/grafana` (`8.11.3`) com `infra/observability/grafana-values.yaml`.
-   - Valida com `kubeconform -strict` todos os manifestos raw (`infra/warehouse/*.yaml`, `infra/fundamentals/namespace.yaml`, `infra/keda/workloads.yaml`, `infra/observability/prometheus.yaml`, `infra/observability/kube-state-metrics.yaml`, `infra/observability/dashboards.yaml`, `infra/argo/demo/namespace.yaml`, `infra/argo/executor-rbac.yaml`).
+   - Valida com `kubeconform -strict` todos os manifestos raw (`infra/warehouse/*.yaml`, `infra/fundamentals/namespace.yaml`, `infra/keda/workloads.yaml`, `infra/observability/prometheus.yaml`, `infra/observability/kube-state-metrics.yaml`, `infra/observability/dashboards.yaml`, `infra/argo/demo/namespace.yaml`, `infra/argo/executor-rbac.yaml`, `infra/argo/argocd-ui.yaml`) e valida os CRDs do GitOps com `kubeconform -strict -ignore-missing-schemas` (`infra/argo/root-app.yaml`, `infra/argo/apps/*.yaml`).
 3. **`docker-build`:** valida o build da imagem OCI a partir do `Dockerfile`.
 
 Para rodar a mesma verificação Python localmente antes de abrir PR:
@@ -417,7 +418,17 @@ Para implantar o módulo Argo (`argocd` + `argo` com RBAC dedicado `cnpj-workflo
 uv run cnpj-lab up --modules argo
 ```
 
-Valide a saúde da API do Argo CD e execute o workflow `infra/argo/workflow-smoke.yaml` (que imprime `argo-workflows-local-proof: ok` sob `PodSecurity restricted`):
+O Argo CD é exposto em `http://127.0.0.1:18443` (`infra/argo/argocd-ui.yaml`: ConfigMap `argocd-cmd-params-cm` com `server.insecure: "true"` e Service `argocd-ui` `LoadBalancer` `8443 → 8080`, publicado pelo mapeamento `18443:8443` do `infra/k3d/cluster.yaml`). A senha inicial do usuário `admin` fica no Secret `argocd/argocd-initial-admin-secret` e aparece em `uv run cnpj-lab status --show-passwords`.
+
+O GitOps é um **App-of-Apps**:
+
+- `infra/argo/root-app.yaml` — Application `cnpj-platform` sincroniza `infra/argo/apps` do branch corrente;
+- `infra/argo/apps/project.yaml` — AppProject `cnpj-intel` (repositórios Git/Helm e namespaces permitidos);
+- Applications filhas por sync-wave: `0` `cnpj-warehouse` (`infra/warehouse`, exclui `*.patch.yaml`), `1` `cnpj-airflow` (chart `airflow` `1.22.0` + `values.yaml`), `cnpj-monitoring` (`infra/observability`, exclui `grafana-values.yaml`), `cnpj-grafana` (chart `grafana` `8.11.3` + `grafana-values.yaml`), `2` `cnpj-argo-demo` (`infra/argo/demo`).
+
+O `migrateDatabaseJob` do Airflow leva `argocd.argoproj.io/hook: Sync` e `argocd.argoproj.io/hook-delete-policy: BeforeHookCreation`, então cada sync recria o Job de migração.
+
+Valide a saúde da UI do Argo CD, as 6 Applications do App-of-Apps e execute o workflow `infra/argo/workflow-smoke.yaml` (que imprime `argo-workflows-local-proof: ok` sob `PodSecurity restricted`):
 
 ```bash
 uv run cnpj-lab smoke --target argo
