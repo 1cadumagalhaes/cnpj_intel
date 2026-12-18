@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import datetime as dt
 import json
 import subprocess
@@ -611,6 +613,27 @@ def smoke_argo(paths: LabPaths) -> str:
     ver_data = ver_resp.json()
     api_version = str(ver_data.get("Version") or ver_data.get("version") or "unknown")
 
+    password = _argocd_admin_password(paths)
+    try:
+        session_resp = httpx.post(
+            f"{base_url}/api/v1/session",
+            json={"username": "admin", "password": password},
+            timeout=10.0,
+        )
+    except httpx.HTTPError as exc:
+        raise LabError("Argo CD /api/v1/session request failed") from exc
+    if session_resp.status_code != 200:
+        raise LabError(
+            f"Argo CD /api/v1/session returned HTTP {session_resp.status_code} for admin"
+        )
+    try:
+        session_data = session_resp.json()
+    except ValueError as exc:
+        raise LabError("Argo CD /api/v1/session returned invalid JSON") from exc
+    token = session_data.get("token") if isinstance(session_data, dict) else None
+    if not isinstance(token, str) or not token:
+        raise LabError("Argo CD /api/v1/session response missing session token")
+
     raw = _kubectl(
         paths,
         ["-n", "argocd", "get", "applications.argoproj.io", "-o", "json"],
@@ -625,7 +648,38 @@ def smoke_argo(paths: LabPaths) -> str:
     if missing:
         raise LabError(f"Argo CD Applications missing: {missing}")
 
-    return f"argo: Argo CD {api_version} healthy; {len(ARGO_APPLICATIONS)} Applications present"
+    return (
+        f"argo: Argo CD {api_version} healthy; admin login OK; "
+        f"{len(ARGO_APPLICATIONS)} Applications present"
+    )
+
+
+def _argocd_admin_password(paths: LabPaths) -> str:
+    """Read and base64-decode the initial Argo CD admin password from the cluster."""
+    proc = _kubectl(
+        paths,
+        [
+            "-n",
+            "argocd",
+            "get",
+            "secret",
+            "argocd-initial-admin-secret",
+            "-o",
+            "jsonpath={.data.password}",
+        ],
+        check=False,
+        timeout=30,
+    )
+    encoded = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not encoded:
+        raise LabError("argocd-initial-admin-secret password is missing or empty")
+    try:
+        decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+        raise LabError("argocd-initial-admin-secret password is not valid base64 UTF-8") from exc
+    if not decoded:
+        raise LabError("argocd-initial-admin-secret password decoded to empty")
+    return decoded
 
 
 def run_smoke(paths: LabPaths, target: SmokeTarget = "pipeline") -> list[str]:
