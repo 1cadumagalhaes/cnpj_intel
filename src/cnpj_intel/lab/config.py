@@ -19,9 +19,11 @@ REGISTRY_PORT = 5111
 IMAGE_NAME = "cnpj-intel-airflow"
 
 AIRFLOW_CHART_VERSION = "1.22.0"
+KEDA_CHART_VERSION = "2.17.2"
 GRAFANA_CHART_VERSION = "8.11.3"
 ARGOCD_VERSION = "v3.6.4"
 ARGOCD_SHA256 = "e26d1a14dac27b38af2929a6936954da00f00d4b9721acae37d2fd1c59b2f88d"
+WORKFLOWS_VERSION = "v4.1.7"
 
 LOCAL_URLS: tuple[tuple[str, str], ...] = (
     ("Airflow UI / API", "http://127.0.0.1:18080"),
@@ -29,6 +31,7 @@ LOCAL_URLS: tuple[tuple[str, str], ...] = (
     ("Grafana", "http://127.0.0.1:13000"),
     ("Prometheus", "http://127.0.0.1:19090"),
     ("Argo CD UI", "http://127.0.0.1:18443"),
+    ("Argo Workflows UI", "http://127.0.0.1:12746"),
     ("Local Registry", f"http://127.0.0.1:{REGISTRY_PORT}"),
 )
 

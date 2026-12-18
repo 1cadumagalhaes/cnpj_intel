@@ -30,8 +30,8 @@ são instalados como binários **Linux nativos** dentro do WSL2.
 | --- | --- | --- |
 | [`01-base-apt.sh`](01-base-apt.sh) | Pacotes base via `apt-get`: `git`, `curl`, `ca-certificates`, `gnupg`, `unzip`, `tar`, `jq`, `make`, `build-essential`, `openssh-client`, `bash-completion`, `iproute2`, `netcat-openbsd`; **GitHub CLI** (`gh`) pelo repositório oficial `cli.github.com`; `git config --global core.autocrlf=input` e `core.eol=lf`; limites de `inotify` aplicados e persistidos em `/etc/sysctl.d/99-cnpj-intel-inotify.conf` | pacotes da distro; `fs.inotify.max_user_instances=512`, `fs.inotify.max_user_watches=524288` |
 | [`02-install-k8s-tools.sh`](02-install-k8s-tools.sh) | Binários Linux em `~/.local/bin` (antes de qualquer `.exe` do Windows), com checksum oficial e `--force` para reinstalar | `kubectl v1.37.3`, `k3d v5.9.0`, `helm v4.3.0`, `kubeconform v0.6.7` |
-| [`03-install-python-dbt.sh`](03-install-python-dbt.sh) | `uv` em `~/.local/bin`, Python gerenciado pelo `uv` e **dbt Fusion** (binário nativo, *não* o dbt Python) | `uv` (última), Python `3.13`, `dbt 2.0.18` (GA) |
-| [`04-configure-shell.sh`](04-configure-shell.sh) | bloco idempotente em `~/.bashrc` (e `~/.zshrc` se existir) que garante `~/.local/bin` no início do `$PATH` e exporta `DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true` (obrigatório para o adapter `postgres` no dbt 2.0 GA); valida `/mnt/`, `docker info` e se `docker`/`kubectl`/`helm`/`k3d` apontam para `*.exe`; opcionalmente escreve `%UserProfile%\.wslconfig` | — |
+| [`03-install-python-dbt.sh`](03-install-python-dbt.sh) | `uv` em `~/.local/bin`, Python gerenciado pelo `uv` e **dbt Fusion** (binário nativo, *não* o dbt Python) | `uv` (última), Python `3.13`, `dbt Fusion 2.0.18` (GA) |
+| [`04-configure-shell.sh`](04-configure-shell.sh) | Bloco idempotente em `~/.bashrc` (e `~/.zshrc` se existir) que garante `~/.local/bin` no início do `$PATH` e exporta `DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true`; valida `/mnt/`, `docker info` e se `docker`/`kubectl`/`helm`/`k3d` apontam para `*.exe`; opcionalmente escreve `%UserProfile%\.wslconfig` | — |
 | [`install-all.sh`](install-all.sh) | Orquestra `01 → 02 → 03 → 04`; `--check-only` faz auditoria read-only; `--no-apt`, `--force`, `--write-wslconfig`, `--sync-repo` | todas as acima |
 
 Detalhes de implementação:
@@ -49,8 +49,8 @@ Detalhes de implementação:
 
 ```bash
 mkdir -p ~/work && cd ~/work
-git clone https://github.com/1cadumagalhaes/orquestracao-em-escala-com-kubernetes.git
-cd orquestracao-em-escala-com-kubernetes
+git clone https://github.com/1cadumagalhaes/cnpj_intel.git
+cd cnpj_intel
 ```
 
 ### 3.2 Rodar o bootstrap

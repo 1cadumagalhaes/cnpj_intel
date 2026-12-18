@@ -12,7 +12,7 @@ MODULE_PORTS: dict[str, tuple[int, ...]] = {
     "warehouse": (18081,),
     "airflow": (18080,),
     "observability": (13000, 19090),
-    "argo": (18443,),
+    "argo": (18443, 12746),
 }
 
 PORT_LABELS: dict[int, str] = {
@@ -21,6 +21,7 @@ PORT_LABELS: dict[int, str] = {
     13000: "Grafana",
     19090: "Prometheus",
     18443: "Argo CD UI",
+    12746: "Argo Workflows UI",
 }
 
 

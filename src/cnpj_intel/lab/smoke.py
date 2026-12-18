@@ -1,4 +1,4 @@
-"""Deterministic smoke tests for warehouse, Airflow, pipeline, backfill, observability, argo."""
+"""Deterministic smoke tests for warehouse, Airflow, pipeline, KEDA, observability, and Argo."""
 
 from __future__ import annotations
 
@@ -22,12 +22,22 @@ from cnpj_intel.lab.config import (
     run_cmd,
 )
 
-SmokeTarget = Literal["warehouse", "airflow", "pipeline", "backfill", "observability", "argo"]
+SmokeTarget = Literal[
+    "all",
+    "warehouse",
+    "airflow",
+    "pipeline",
+    "backfill",
+    "keda",
+    "observability",
+    "argo",
+]
 SMOKE_TARGETS: tuple[str, ...] = (
     "warehouse",
     "airflow",
     "pipeline",
     "backfill",
+    "keda",
     "observability",
     "argo",
 )
@@ -49,12 +59,13 @@ def _kubectl(
     check: bool = True,
     timeout: float | None = 120,
 ) -> subprocess.CompletedProcess[str]:
-    return run_cmd(
+    proc = run_cmd(
         ["kubectl", "--kubeconfig", str(paths.kubeconfig), "--context", KUBE_CONTEXT, *args],
         input_text=input_text,
         check=check,
         timeout=timeout,
     )
+    return proc
 
 
 def _psql(
@@ -222,6 +233,30 @@ def _trigger_and_wait_dag(
     raise LabError(f"Timed out waiting for DAG {dag_id} run {run_id} (last state={last_state})")
 
 
+def _wait_for_auto_dag_run(
+    paths: LabPaths,
+    dag_id: str,
+    *,
+    previous_run_ids: set[str],
+    timeout_s: int = 180,
+) -> dict[str, object]:
+    deadline = time.monotonic() + timeout_s
+    last_state = "pending"
+    while time.monotonic() < deadline:
+        raw = _airflow_cli(paths, ["dags", "list-runs", dag_id, "-o", "json"])
+        runs = _parse_airflow_json(raw)
+        for run in runs:
+            rid = str(run.get("run_id") or run.get("dag_run_id") or "")
+            if rid and rid not in previous_run_ids:
+                last_state = str(run.get("state") or "unknown")
+                if last_state == "success":
+                    return run
+                if last_state == "failed":
+                    raise LabError(f"Auto-triggered DAG {dag_id} run {rid} failed")
+        time.sleep(3)
+    raise LabError(f"Timed out waiting for Asset-triggered {dag_id} run (last state={last_state})")
+
+
 def smoke_airflow(paths: LabPaths) -> str:
     """Verify Airflow API health, zero DAG import errors, and synthetic_smoke worker execution."""
     health_ok = False
@@ -253,9 +288,15 @@ def smoke_airflow(paths: LabPaths) -> str:
 
 
 def smoke_pipeline(paths: LabPaths) -> str:
-    """Run cnpj_pipeline (demo 2026-11), reconcile marts, and run cnpj_isolated_audit."""
-    for dag_id in ("cnpj_pipeline", "cnpj_isolated_audit"):
+    """Run cnpj_pipeline (demo 2026-11), Asset-triggered cnpj_mart_metrics, and audit DAG."""
+    for dag_id in ("cnpj_pipeline", "cnpj_mart_metrics", "cnpj_isolated_audit"):
         _airflow_cli(paths, ["dags", "unpause", dag_id])
+
+    metrics_runs_raw = _airflow_cli(paths, ["dags", "list-runs", "cnpj_mart_metrics", "-o", "json"])
+    existing_metrics_runs = {
+        str(r.get("run_id") or r.get("dag_run_id") or "")
+        for r in _parse_airflow_json(metrics_runs_raw)
+    }
 
     stamp = int(time.time())
     pipeline_run_id = f"smoke-pipeline-{stamp}"
@@ -274,9 +315,17 @@ def smoke_pipeline(paths: LabPaths) -> str:
     task_map = {item.get("task_id"): item.get("state") for item in states}
     if not states or any(item.get("state") != "success" for item in states):
         raise LabError(f"Not all cnpj_pipeline tasks succeeded: {task_map}")
-    for required_prefix in ("resolve_sources", "load_raw_archive", "dbt_warehouse"):
+    for required_prefix in ("dbt_warehouse", "publish_mart_asset"):
         if not any(str(tid).startswith(required_prefix) for tid in task_map):
             raise LabError(f"Expected task '{required_prefix}*' missing in {list(task_map)}")
+
+    metrics_run = _wait_for_auto_dag_run(
+        paths,
+        "cnpj_mart_metrics",
+        previous_run_ids=existing_metrics_runs,
+        timeout_s=180,
+    )
+    metrics_run_id = str(metrics_run.get("run_id") or metrics_run.get("dag_run_id"))
 
     fct_count = int(
         _psql(
@@ -313,7 +362,7 @@ def smoke_pipeline(paths: LabPaths) -> str:
     audit_run_id = f"smoke-audit-{stamp}"
     _trigger_and_wait_dag(paths, "cnpj_isolated_audit", run_id=audit_run_id, timeout_s=180)
     return (
-        f"pipeline: cnpj_pipeline={pipeline_run_id}, "
+        f"pipeline: cnpj_pipeline={pipeline_run_id}, cnpj_mart_metrics={metrics_run_id} (Asset), "
         f"fct={fct_count}, uf={uf_count}, estab_sum={estab_sum}, audit={audit_run_id}"
     )
 
@@ -491,6 +540,89 @@ def smoke_backfill(paths: LabPaths) -> str:
     )
 
 
+def _keda_worker_replicas(paths: LabPaths) -> tuple[int, int, int]:
+    raw = _kubectl(
+        paths,
+        ["-n", "cnpj-intel", "get", "deployment", "keda-signal-worker", "-o", "json"],
+    ).stdout
+    dep = json.loads(raw)
+    desired = int((dep.get("spec") or {}).get("replicas") or 0)
+    status = dep.get("status") or {}
+    actual = int(status.get("replicas") or 0)
+    ready = int(status.get("readyReplicas") or 0)
+    return desired, actual, ready
+
+
+def _wait_keda_replicas(paths: LabPaths, expected: int, timeout_s: int) -> None:
+    deadline = time.monotonic() + timeout_s
+    last = (0, 0, 0)
+    while time.monotonic() < deadline:
+        last = _keda_worker_replicas(paths)
+        if last == (expected, expected, expected):
+            return
+        time.sleep(3)
+    raise LabError(f"Timed out waiting for keda-signal-worker replicas={expected}; last={last}")
+
+
+def smoke_keda(paths: LabPaths) -> str:
+    """Verify KEDA PostgreSQL scaler 0 -> 2 -> 0 autoscaling and 2 distinct worker consumers."""
+    _kubectl(
+        paths,
+        [
+            "-n",
+            "cnpj-intel",
+            "wait",
+            "--for=condition=Ready",
+            "scaledobject/keda-signal-worker",
+            "--timeout=90s",
+        ],
+    )
+    _wait_keda_replicas(paths, 0, 120)
+
+    raw_ids = _psql(
+        paths,
+        "keda",
+        "keda_queue",
+        "INSERT INTO validation_jobs (archive_name, payload_bytes) "
+        "VALUES ('smoke_empresas.zip', 1024), ('smoke_estab.zip', 2048) RETURNING id",
+    )
+    job_ids = [int(line.strip()) for line in raw_ids.splitlines() if line.strip()]
+    if len(job_ids) != 2:
+        raise LabError(f"Expected 2 inserted validation_jobs IDs, got {raw_ids!r}")
+    psql_vars = {"id1": str(job_ids[0]), "id2": str(job_ids[1])}
+
+    try:
+        _wait_keda_replicas(paths, 2, 90)
+        deadline = time.monotonic() + 120
+        completed = ""
+        while time.monotonic() < deadline:
+            completed = _psql(
+                paths,
+                "keda",
+                "keda_queue",
+                "SELECT COUNT(*) || '|' || COUNT(DISTINCT consumer_name) "
+                "FROM validation_jobs WHERE id IN (:id1, :id2) "
+                "AND state = 'done' AND checksum IS NOT NULL AND finished_at IS NOT NULL",
+                variables=psql_vars,
+            )
+            if completed == "2|2":
+                break
+            time.sleep(2)
+        if completed != "2|2":
+            raise LabError(f"Expected 2 completed jobs from 2 distinct pods, got {completed!r}")
+        _wait_keda_replicas(paths, 0, 150)
+    finally:
+        _psql(
+            paths,
+            "keda",
+            "keda_queue",
+            "DELETE FROM validation_jobs WHERE id IN (:id1, :id2)",
+            variables=psql_vars,
+        )
+
+    return f"keda: scaled 0 -> 2 -> 0 and processed job IDs {job_ids} across 2 distinct pods"
+
+
 def smoke_observability(paths: LabPaths) -> str:
     """Verify Prometheus metrics, Grafana health/datasource/dashboards, alert, and log."""
     prom_url = "http://127.0.0.1:19090"
@@ -594,7 +726,7 @@ def smoke_observability(paths: LabPaths) -> str:
 
 
 def smoke_argo(paths: LabPaths) -> str:
-    """Verify Argo CD UI on 18443 and the App-of-Apps Applications in `argocd`."""
+    """Verify Argo CD UI 18443, Argo Workflows UI 12746, App-of-Apps, and Workflow smoke."""
     base_url = "http://127.0.0.1:18443"
     deadline = time.monotonic() + 60
     healthy = False
@@ -650,9 +782,90 @@ def smoke_argo(paths: LabPaths) -> str:
     if missing:
         raise LabError(f"Argo CD Applications missing: {missing}")
 
+    wf_ui_url = "http://127.0.0.1:12746"
+    wf_deadline_ui = time.monotonic() + 60
+    wf_ui_healthy = False
+    while time.monotonic() < wf_deadline_ui:
+        try:
+            wf_resp = httpx.get(f"{wf_ui_url}/", timeout=10.0)
+            if wf_resp.status_code == 200:
+                wf_ui_healthy = True
+                break
+        except httpx.HTTPError:
+            pass
+        time.sleep(2)
+    if not wf_ui_healthy:
+        raise LabError(
+            "Argo Workflows UI did not become healthy on http://127.0.0.1:12746 within 60s"
+        )
+
+    wf_ver_resp = httpx.get(f"{wf_ui_url}/api/v1/version", timeout=10.0)
+    wf_ver_resp.raise_for_status()
+    wf_ver_data = wf_ver_resp.json()
+    wf_version = str(wf_ver_data.get("version") or wf_ver_data.get("Version") or "unknown")
+
+    created = json.loads(
+        _kubectl(
+            paths,
+            [
+                "create",
+                "-n",
+                "argo",
+                "-f",
+                str(paths.root / "infra/argo/workflow-smoke.yaml"),
+                "-o",
+                "json",
+            ],
+        ).stdout
+    )
+    wf_name = str(created["metadata"]["name"])
+
+    wf_deadline = time.monotonic() + 180
+    phase = ""
+    while time.monotonic() < wf_deadline:
+        phase = _kubectl(
+            paths,
+            ["get", "workflow", wf_name, "-n", "argo", "-o", "jsonpath={.status.phase}"],
+            check=False,
+        ).stdout.strip()
+        if phase == "Succeeded":
+            break
+        if phase in {"Failed", "Error"}:
+            raise LabError(f"Argo Workflow {wf_name} ended in phase={phase}")
+        time.sleep(2)
+    if phase != "Succeeded":
+        raise LabError(f"Argo Workflow {wf_name} did not succeed within 180s (phase={phase!r})")
+
+    pod_names = _kubectl(
+        paths,
+        [
+            "get",
+            "pods",
+            "-n",
+            "argo",
+            "-l",
+            f"workflows.argoproj.io/workflow={wf_name}",
+            "-o",
+            "jsonpath={.items[*].metadata.name}",
+        ],
+    ).stdout.split()
+    if len(pod_names) < 3:
+        raise LabError(f"Expected >= 3 pods for DAG Workflow {wf_name}, got {pod_names}")
+
+    combined_logs = "\n".join(
+        _kubectl(paths, ["logs", "-n", "argo", pod_name, "-c", "main"]).stdout
+        for pod_name in pod_names
+    )
+    if "argo-workflows-local-proof: ok" not in combined_logs:
+        raise LabError(
+            f"Expected proof line missing from workflow pods {pod_names} logs: {combined_logs!r}"
+        )
+
     return (
         f"argo: Argo CD {api_version} healthy; admin login OK; "
-        f"{len(ARGO_APPLICATIONS)} Applications present"
+        f"{len(ARGO_APPLICATIONS)} Applications present; "
+        f"Argo Workflows {wf_version} UI OK; "
+        f"Workflow {wf_name} Succeeded (proof ok)"
     )
 
 
@@ -684,19 +897,20 @@ def _argocd_admin_password(paths: LabPaths) -> str:
     return decoded
 
 
-def run_smoke(paths: LabPaths, target: SmokeTarget = "pipeline") -> list[str]:
-    """Run smoke checks for Aula 5 targets and return summary lines."""
+def run_smoke(paths: LabPaths, target: SmokeTarget = "all") -> list[str]:
+    """Run one or all smoke targets and return summary lines."""
     verify_kubeconfig(paths.kubeconfig)
+    selected = list(SMOKE_TARGETS) if target == "all" else [target]
     runners = {
         "warehouse": smoke_warehouse,
         "airflow": smoke_airflow,
         "pipeline": smoke_pipeline,
         "backfill": smoke_backfill,
+        "keda": smoke_keda,
         "observability": smoke_observability,
         "argo": smoke_argo,
     }
-    if target not in runners:
-        raise LabError(
-            f"Unsupported smoke target {target!r}; valid targets: {', '.join(SMOKE_TARGETS)}"
-        )
-    return [runners[target](paths)]
+    summaries: list[str] = []
+    for name in selected:
+        summaries.append(runners[name](paths))
+    return summaries

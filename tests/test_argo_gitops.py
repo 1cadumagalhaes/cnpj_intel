@@ -9,7 +9,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REPO_URL = "https://github.com/1cadumagalhaes/cnpj_intel.git"
-EXPECTED_REVISION = "aula-05"
+EXPECTED_REVISION = "aula-06"
 
 
 def _load_docs(rel_path: str) -> list[dict]:
@@ -21,6 +21,48 @@ def test_cluster_exposes_argocd_ui_on_18443() -> None:
     cluster = yaml.safe_load((REPO_ROOT / "infra/k3d/cluster.yaml").read_text(encoding="utf-8"))
     ports = {entry["port"]: entry.get("nodeFilters") for entry in cluster["ports"]}
     assert ports["127.0.0.1:18443:8443"] == ["loadbalancer"]
+
+
+def test_cluster_exposes_argo_workflows_ui_on_12746() -> None:
+    cluster = yaml.safe_load((REPO_ROOT / "infra/k3d/cluster.yaml").read_text(encoding="utf-8"))
+    ports = {entry["port"]: entry.get("nodeFilters") for entry in cluster["ports"]}
+    assert ports["127.0.0.1:12746:2746"] == ["loadbalancer"]
+
+
+def test_argo_workflows_ui_manifest_exposes_loadbalancer_service() -> None:
+    (service,) = _load_docs("infra/argo/argo-workflows-ui.yaml")
+    assert service["apiVersion"] == "v1"
+    assert service["kind"] == "Service"
+    assert service["metadata"]["name"] == "argo-workflows-ui"
+    assert service["metadata"]["namespace"] == "argo"
+    assert service["metadata"]["labels"] == {
+        "app.kubernetes.io/part-of": "argo-workflows",
+        "app.kubernetes.io/owner": "cnpj-intel",
+    }
+    spec = service["spec"]
+    assert spec["type"] == "LoadBalancer"
+    assert spec["selector"] == {"app": "argo-server"}
+    assert spec["ports"] == [{"name": "http", "port": 2746, "targetPort": 2746, "protocol": "TCP"}]
+
+
+def test_argo_workflows_kustomization_patches_argo_server_http_without_login() -> None:
+    kustomization = yaml.safe_load(
+        (REPO_ROOT / "infra/argo/workflows-install/kustomization.yaml").read_text(encoding="utf-8")
+    )
+    patches = kustomization["patches"]
+    assert len(patches) == 1
+    patch_entry = patches[0]
+    assert patch_entry["target"] == {
+        "group": "apps",
+        "version": "v1",
+        "kind": "Deployment",
+        "name": "argo-server",
+    }
+    patch_doc = yaml.safe_load(patch_entry["patch"])
+    containers = patch_doc["spec"]["template"]["spec"]["containers"]
+    server = next(c for c in containers if c["name"] == "argo-server")
+    assert server["args"] == ["server", "--namespaced", "--auth-mode=server", "--secure=false"]
+    assert server["readinessProbe"] == {"httpGet": {"scheme": "HTTP"}}
 
 
 def test_airflow_migration_job_is_argocd_sync_hook_with_delete_policy() -> None:
@@ -205,3 +247,47 @@ def test_helm_applications_use_chart_and_values_ref(
         "ref": "values",
     }
     assert (REPO_ROOT / values_file).is_file()
+
+
+def test_workflow_smoke_is_multistep_restricted_dag() -> None:
+    (workflow,) = _load_docs("infra/argo/workflow-smoke.yaml")
+    assert workflow["apiVersion"] == "argoproj.io/v1alpha1"
+    assert workflow["kind"] == "Workflow"
+
+    spec = workflow["spec"]
+    assert spec["entrypoint"] == "cnpj-demo-dag"
+    assert spec["serviceAccountName"] == "cnpj-workflow-executor"
+
+    volumes = {vol["name"]: vol for vol in spec["volumes"]}
+    assert "out" in volumes
+    assert "emptyDir" in volumes["out"]
+
+    templates = {tmpl["name"]: tmpl for tmpl in spec["templates"]}
+    assert {"cnpj-demo-dag", "emitir-contagem", "validar-consolidacao"}.issubset(templates)
+
+    dag_tasks = {task["name"]: task for task in templates["cnpj-demo-dag"]["dag"]["tasks"]}
+    assert {"verificar-empresas", "verificar-estabelecimentos", "consolidar-prova"}.issubset(
+        dag_tasks
+    )
+    assert dag_tasks["consolidar-prova"]["dependencies"] == [
+        "verificar-empresas",
+        "verificar-estabelecimentos",
+    ]
+
+    emitir = templates["emitir-contagem"]
+    assert emitir["container"]["volumeMounts"] == [{"name": "out", "mountPath": "/mnt/out"}]
+    assert emitir["outputs"]["parameters"] == [
+        {"name": "contagem", "valueFrom": {"path": "/mnt/out/contagem.txt"}}
+    ]
+
+    expected_image = (
+        "busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+    )
+    for tmpl_name in ("emitir-contagem", "validar-consolidacao"):
+        container = templates[tmpl_name]["container"]
+        assert container["image"] == expected_image
+        sec = container["securityContext"]
+        assert sec["runAsNonRoot"] is True
+        assert sec["readOnlyRootFilesystem"] is True
+        assert sec["allowPrivilegeEscalation"] is False
+        assert sec["capabilities"]["drop"] == ["ALL"]

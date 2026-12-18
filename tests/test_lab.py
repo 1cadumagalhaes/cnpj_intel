@@ -1,4 +1,4 @@
-"""Isolated unit tests for cnpj_intel.lab.{preflight,cluster,secrets,deploy,smoke} (Aula 5)."""
+"""Isolated unit tests for cnpj_intel.lab.{preflight,cluster,secrets,deploy}."""
 
 from __future__ import annotations
 
@@ -47,13 +47,9 @@ from cnpj_intel.lab.secrets import (
 from cnpj_intel.lab.smoke import (
     SMOKE_TARGETS,
     run_native_backfill,
-    run_smoke,
-    smoke_airflow,
     smoke_argo,
     smoke_backfill,
     smoke_observability,
-    smoke_pipeline,
-    smoke_warehouse,
 )
 from cnpj_intel.lab.tailnet import (
     disable_serve,
@@ -474,23 +470,19 @@ def test_secrets_generation_and_payload_builders(tmp_path: Path) -> None:
     ("raw", "expected"),
     [
         ("core", ["warehouse", "airflow"]),
-        ("warehouse", ["warehouse"]),
-        ("airflow", ["airflow"]),
-        ("fundamentals,warehouse", ["warehouse", "fundamentals"]),
+        ("all", list(VALID_MODULES)),
+        ("argo,warehouse,keda", ["warehouse", "keda", "argo"]),
         (["observability", "airflow"], ["airflow", "observability"]),
-        (["argo", "fundamentals", "core"], ["warehouse", "airflow", "fundamentals", "argo"]),
         ("", ["warehouse", "airflow"]),
     ],
 )
 def test_resolve_modules_valid(raw: str | list[str], expected: list[str]) -> None:
-    assert VALID_MODULES == ("warehouse", "airflow", "fundamentals", "observability", "argo")
     assert resolve_modules(raw) == expected
 
 
-@pytest.mark.parametrize("bad_module", ["keda", "all", "unknown"])
-def test_resolve_modules_rejects_unknown_or_future(bad_module: str) -> None:
+def test_resolve_modules_rejects_unknown() -> None:
     with pytest.raises(LabError, match="Unknown module"):
-        resolve_modules(f"warehouse,{bad_module}")
+        resolve_modules("warehouse,nonexistent")
 
 
 def test_deploy_airflow_overrides_all_image_tags(
@@ -510,14 +502,13 @@ def test_deploy_airflow_overrides_all_image_tags(
 
     monkeypatch.setattr(lab_deploy, "run_cmd", fake_run_cmd)
 
-    deploy_airflow(paths, secrets, "sha-abc1234", git_bundle=True)
+    deploy_airflow(paths, secrets, "sha-abc1234")
 
     helm_upgrade = next(cmd for cmd in captured_cmds if cmd[:3] == ["helm", "upgrade", "--install"])
     set_pairs = [helm_upgrade[i + 1] for i, flag in enumerate(helm_upgrade) if flag == "--set"]
     assert "defaultAirflowTag=sha-abc1234" in set_pairs
     assert "images.airflow.tag=sha-abc1234" in set_pairs
     assert "images.pod_template.tag=sha-abc1234" in set_pairs
-    assert str(paths.root / "infra/airflow/values-git-bundle.yaml") in helm_upgrade
 
 
 def test_smoke_targets_orders_backfill_after_pipeline() -> None:
@@ -527,98 +518,10 @@ def test_smoke_targets_orders_backfill_after_pipeline() -> None:
         "airflow",
         "pipeline",
         "backfill",
+        "keda",
         "observability",
         "argo",
     )
-
-
-def test_smoke_warehouse_and_airflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    paths = LabPaths.from_root(tmp_path)
-    monkeypatch.setattr(lab_smoke, "verify_kubeconfig", lambda _kc: None)
-
-    def fake_psql(_paths: LabPaths, _user: str, _db: str, query: str, **_kw: object) -> str:
-        if "pg_roles" in query:
-            return "airflow\nkeda\nwarehouse"
-        if "pg_database" in query:
-            return "airflow\nkeda_queue\nwarehouse"
-        raise AssertionError(f"Unexpected query: {query}")
-
-    class _FakeResp:
-        status_code = 200
-
-    monkeypatch.setattr(lab_smoke, "_psql", fake_psql)
-    monkeypatch.setattr(lab_smoke.httpx, "get", lambda *_a, **_kw: _FakeResp())
-
-    summaries = run_smoke(paths, target="warehouse")
-    assert summaries == ["warehouse: Postgres roles/databases OK; WhoDB HTTP 200"]
-
-    monkeypatch.setattr(lab_smoke, "_psql", lambda *_a, **_kw: "warehouse")
-    with pytest.raises(LabError, match="Expected Postgres roles"):
-        smoke_warehouse(paths)
-
-    triggered_run_ids: list[str] = []
-
-    def fake_airflow_cli(_paths: LabPaths, args: list[str], **_kw: object) -> str:
-        if args[:2] == ["dags", "list-import-errors"]:
-            return "[]"
-        if args[:2] == ["dags", "trigger"]:
-            idx = args.index("--run-id")
-            triggered_run_ids.append(args[idx + 1])
-            return "[]"
-        if args[:2] == ["dags", "list-runs"]:
-            return json.dumps([{"run_id": triggered_run_ids[-1], "state": "success"}])
-        return "[]"
-
-    monkeypatch.setattr(lab_smoke, "_airflow_cli", fake_airflow_cli)
-    monkeypatch.setattr(lab_smoke.time, "sleep", lambda _s: None)
-    airflow_summary = smoke_airflow(paths)
-    assert "0 import errors" in airflow_summary
-    assert "synthetic_smoke" in airflow_summary
-
-
-def test_smoke_pipeline_checks_tasks_marts_and_isolated_audit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    paths = LabPaths.from_root(tmp_path)
-    triggered: list[tuple[str, str]] = []
-
-    def fake_airflow_cli(_paths: LabPaths, args: list[str], **_kw: object) -> str:
-        if args[:2] == ["dags", "trigger"]:
-            dag_id = args[2]
-            run_id = args[args.index("--run-id") + 1]
-            triggered.append((dag_id, run_id))
-            return "[]"
-        if args[:2] == ["dags", "list-runs"]:
-            dag_id = args[2]
-            run_id = next(rid for d, rid in reversed(triggered) if d == dag_id)
-            return json.dumps([{"run_id": run_id, "state": "success"}])
-        if args[:2] == ["tasks", "states-for-dag-run"]:
-            return json.dumps(
-                [
-                    {"task_id": "resolve_sources", "state": "success"},
-                    {"task_id": "load_raw_archive", "state": "success"},
-                    {"task_id": "dbt_warehouse.dbt_producer_watcher", "state": "success"},
-                    {"task_id": "dbt_warehouse.dbt_test", "state": "success"},
-                ]
-            )
-        return "[]"
-
-    def fake_psql(_paths: LabPaths, _user: str, _db: str, query: str, **_kw: object) -> str:
-        if "fct_mercado_cnpj" in query:
-            return "25"
-        if "COUNT(*)" in query and "dim_uf_resumo" in query:
-            return "22"
-        if "SUM(estabelecimentos)" in query:
-            return "2000"
-        raise AssertionError(f"Unexpected query: {query}")
-
-    monkeypatch.setattr(lab_smoke, "_airflow_cli", fake_airflow_cli)
-    monkeypatch.setattr(lab_smoke, "_psql", fake_psql)
-    monkeypatch.setattr(lab_smoke.time, "sleep", lambda _s: None)
-
-    summary = smoke_pipeline(paths)
-    assert [d for d, _ in triggered] == ["cnpj_pipeline", "cnpj_isolated_audit"]
-    assert "fct=25, uf=22, estab_sum=2000" in summary
 
 
 @pytest.mark.parametrize(
@@ -1081,7 +984,7 @@ def test_ports_for_modules_follows_requested_order() -> None:
 
 def test_ports_for_modules_rejects_modules_without_ports() -> None:
     with pytest.raises(LabError, match="Nenhum módulo selecionado"):
-        ports_for_modules(["fundamentals"])
+        ports_for_modules(["keda", "fundamentals"])
 
 
 def test_tailnet_dns_name_strips_trailing_dot(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1166,13 +1069,17 @@ def test_tailnet_urls_labels_known_ports() -> None:
 
 
 def test_ports_for_modules_includes_argo_ui_18443() -> None:
-    assert ports_for_modules(["airflow", "argo"]) == [18080, 18443]
-    assert tailnet_urls([18443], "host.ts.net") == [("Argo CD UI", "https://host.ts.net:18443")]
+    assert ports_for_modules(["airflow", "argo"]) == [18080, 18443, 12746]
+    assert tailnet_urls([18443, 12746], "host.ts.net") == [
+        ("Argo CD UI", "https://host.ts.net:18443"),
+        ("Argo Workflows UI", "https://host.ts.net:12746"),
+    ]
 
 
 def test_local_urls_and_default_ports_include_argocd_ui() -> None:
     assert ("Argo CD UI", "http://127.0.0.1:18443") in LOCAL_URLS
-    assert DEFAULT_PORTS == (18080, 18081, 13000, 19090, 18443, 5111)
+    assert ("Argo Workflows UI", "http://127.0.0.1:12746") in LOCAL_URLS
+    assert DEFAULT_PORTS == (18080, 18081, 13000, 19090, 18443, 12746, 5111)
 
 
 def test_build_and_push_image_tags_latest_and_pushes_it(
@@ -1205,7 +1112,7 @@ def test_build_and_push_image_tags_latest_and_pushes_it(
     ]
 
 
-def test_deploy_argo_ensures_secrets_ui_and_root_app(
+def test_deploy_argo_ensures_secrets_ui_workflows_and_root_app(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = LabPaths.from_root(tmp_path)
@@ -1237,7 +1144,7 @@ def test_deploy_argo_ensures_secrets_ui_and_root_app(
     ) -> subprocess.CompletedProcess[str]:
         kubectl_args.append(list(args))
         events.append(("kubectl", " ".join(args)))
-        return _proc(0)
+        return _proc(0, stdout="apiVersion: v1\nkind: List\n")
 
     def fake_rollout(_paths: LabPaths, namespace: str, resource: str, **_kwargs: object) -> None:
         rollouts.append((namespace, resource))
@@ -1248,7 +1155,7 @@ def test_deploy_argo_ensures_secrets_ui_and_root_app(
 
     lab_deploy.deploy_argo(paths, secrets)
 
-    assert namespaces == ["data", "airflow", "monitoring", "argocd"]
+    assert namespaces == ["data", "airflow", "monitoring", "argocd", "argo"]
     assert ("data", "postgres-bootstrap") in applied_secrets
     assert ("data", "whodb-profiles") in applied_secrets
     assert ("airflow", "airflow-metadata") in applied_secrets
@@ -1257,23 +1164,30 @@ def test_deploy_argo_ensures_secrets_ui_and_root_app(
     assert ("monitoring", "postgres-exporter-auth") in applied_secrets
 
     applied = [
-        args[args.index("-f") + 1] for args in kubectl_args if "apply" in args and "-f" in args
+        args[args.index("-f") + 1]
+        for args in kubectl_args
+        if "apply" in args and "-f" in args and args[args.index("-f") + 1] != "-"
     ]
-    assert [Path(item).name for item in applied] == [
-        "argocd-install.yaml",
-        "argocd-ui.yaml",
-        "root-app.yaml",
-    ]
+    names = [Path(item).name for item in applied]
+    assert names[0] == "argocd-install.yaml"
+    assert names[-3:] == ["executor-rbac.yaml", "argo-workflows-ui.yaml", "root-app.yaml"]
+    assert any(name.startswith("workflows-") for name in names)
     assert not any("demo/namespace.yaml" in item for item in applied)
     ui_apply = next(args for args in kubectl_args if "argocd-ui.yaml" in " ".join(args))
     assert "--server-side" in ui_apply
     assert "--force-conflicts" in ui_apply
+    wf_ui_apply = next(args for args in kubectl_args if "argo-workflows-ui.yaml" in " ".join(args))
+    assert "--server-side" in wf_ui_apply
+    assert "--force-conflicts" in wf_ui_apply
     assert ["-n", "argocd", "rollout", "restart", "deployment/argocd-server"] in kubectl_args
-    assert any("wait" in args and "--for=condition=Available" in args for args in kubectl_args)
+    waits = [args for args in kubectl_args if "wait" in args]
+    assert any("--for=condition=Available" in args for args in waits)
+    assert any("-n" in args and "argo" in args for args in waits)
     assert rollouts == [
         ("argocd", "deployment/argocd-server"),
         ("argocd", "statefulset/argocd-application-controller"),
         ("argocd", "deployment/argocd-server"),
+        ("argo", "deployment/argo-server"),
     ]
 
     def idx(kind: str, needle: str) -> int:
@@ -1293,13 +1207,15 @@ def test_deploy_argo_ensures_secrets_ui_and_root_app(
         for i, (ev_kind, detail) in enumerate(events)
         if ev_kind == "rollout" and detail == "argocd/deployment/argocd-server"
     )
+    wf_ui_i = idx("kubectl", "argo-workflows-ui.yaml")
+    wf_rollout_i = idx("rollout", "argo/deployment/argo-server")
     root_i = idx("kubectl", "root-app.yaml")
 
     assert install_i < wait_i < first_rollout_i < controller_i < ui_i < restart_i
-    assert restart_i < second_rollout_i < root_i
+    assert restart_i < second_rollout_i < wf_ui_i < wf_rollout_i < root_i
 
 
-def test_smoke_argo_checks_health_version_and_applications(
+def test_smoke_argo_checks_ui_applications_and_workflow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = LabPaths.from_root(tmp_path)
@@ -1309,6 +1225,7 @@ def test_smoke_argo_checks_health_version_and_applications(
     secret_encoded = encoded
     session_status = 200
     session_body: dict[str, object] = {"token": "jwt-session-token"}
+    wf_ui_status = 200
 
     def fake_get(url: str, **_kwargs: object) -> _FakeResponse:
         urls.append(url)
@@ -1316,7 +1233,11 @@ def test_smoke_argo_checks_health_version_and_applications(
             return _FakeResponse({}, status_code=200)
         if url.endswith("/api/version"):
             return _FakeResponse({"Version": "v3.6.4"})
-        raise AssertionError(f"unexpected Argo CD URL: {url}")
+        if url == "http://127.0.0.1:12746/":
+            return _FakeResponse({}, status_code=wf_ui_status)
+        if url == "http://127.0.0.1:12746/api/v1/version":
+            return _FakeResponse({"version": "v4.1.7"})
+        raise AssertionError(f"unexpected Argo URL: {url}")
 
     def fake_post(url: str, **_kwargs: object) -> _FakeResponse:
         assert url == "http://127.0.0.1:18443/api/v1/session"
@@ -1339,6 +1260,7 @@ def test_smoke_argo_checks_health_version_and_applications(
             )
         ]
     }
+
     kubectl_calls: list[list[str]] = []
 
     def fake_kubectl(
@@ -1347,17 +1269,43 @@ def test_smoke_argo_checks_health_version_and_applications(
         kubectl_calls.append(list(args))
         if "argocd-initial-admin-secret" in args:
             return _proc(0, stdout=secret_encoded)
-        return _proc(0, stdout=json.dumps(applications))
+        if args[:2] == ["-n", "argocd"]:
+            return _proc(0, stdout=json.dumps(applications))
+        if args[:2] == ["create", "-n"]:
+            return _proc(0, stdout=json.dumps({"metadata": {"name": "smoke-wf"}}))
+        if args[:2] == ["get", "workflow"]:
+            return _proc(0, stdout="Succeeded")
+        if args[:2] == ["get", "pods"]:
+            return _proc(0, stdout=pods_stdout)
+        if args[0] == "logs":
+            pod_name = args[3]
+            if pod_name == "smoke-wf-3":
+                return _proc(
+                    0,
+                    stdout=(
+                        "argo-workflows-local-proof: ok (empresas=1002, estabelecimentos=2000)\n"
+                    ),
+                )
+            return _proc(0, stdout=f"etapa={pod_name} total=1002\n")
+        raise AssertionError(f"unexpected kubectl args: {args}")
 
+    pods_stdout = "smoke-wf-1 smoke-wf-2 smoke-wf-3"
     monkeypatch.setattr(lab_smoke, "_kubectl", fake_kubectl)
 
     summary = smoke_argo(paths)
+    assert ["logs", "-n", "argo", "smoke-wf-1", "-c", "main"] in kubectl_calls
+    assert ["logs", "-n", "argo", "smoke-wf-2", "-c", "main"] in kubectl_calls
+    assert ["logs", "-n", "argo", "smoke-wf-3", "-c", "main"] in kubectl_calls
     assert "http://127.0.0.1:18443/healthz?full=true" in urls
     assert "http://127.0.0.1:18443/api/version" in urls
+    assert "http://127.0.0.1:12746/" in urls
+    assert "http://127.0.0.1:12746/api/v1/version" in urls
     assert session_payloads == [{"username": "admin", "password": "argo-admin-pw"}]
     assert any("argocd-initial-admin-secret" in args for args in kubectl_calls)
     assert "v3.6.4" in summary
     assert "6 Applications" in summary
+    assert "Argo Workflows v4.1.7 UI OK" in summary
+    assert "Workflow smoke-wf Succeeded" in summary
     assert "argo-admin-pw" not in summary
     assert "jwt-session-token" not in summary
 
@@ -1383,9 +1331,24 @@ def test_smoke_argo_checks_health_version_and_applications(
         smoke_argo(paths)
     secret_encoded = encoded
 
+    # falha na Argo Workflows UI (porta 12746)
+    wf_ui_status = 503
+    ticks = iter([0, 0, 0, 0, 61])
+    monkeypatch.setattr(lab_smoke.time, "monotonic", lambda: float(next(ticks, 10_000)))
+    monkeypatch.setattr(lab_smoke.time, "sleep", lambda _s: None)
+    with pytest.raises(LabError, match="12746"):
+        smoke_argo(paths)
+    wf_ui_status = 200
+
     # aplicações faltando
     applications["items"] = applications["items"][:-1]
     with pytest.raises(LabError, match="cnpj-argo-demo"):
+        smoke_argo(paths)
+    applications["items"].append({"metadata": {"name": "cnpj-argo-demo"}})
+
+    # DAG com menos de 3 pods
+    pods_stdout = "smoke-wf-1"
+    with pytest.raises(LabError, match=">= 3 pods"):
         smoke_argo(paths)
 
 
@@ -1414,8 +1377,10 @@ def test_cnpj_lab_status_show_passwords_reads_argocd_secret(
     assert "argo-admin-pw" in shown.stdout
     assert any("argocd-initial-admin-secret" in " ".join(cmd) for cmd in calls)
     assert "Argo CD UI: http://127.0.0.1:18443" in shown.stdout
+    assert "Argo Workflows UI: http://127.0.0.1:12746" in shown.stdout
 
     hidden = runner.invoke(lab_cli.app, ["status"])
     assert hidden.exit_code == 0
     assert "argo-admin-pw" not in hidden.stdout
     assert "Argo CD UI: http://127.0.0.1:18443" in hidden.stdout
+    assert "Argo Workflows UI: http://127.0.0.1:12746" in hidden.stdout

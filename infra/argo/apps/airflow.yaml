@@ -20,7 +20,7 @@ spec:
         valueFiles:
           - $values/infra/airflow/values.yaml
     - repoURL: https://github.com/1cadumagalhaes/cnpj_intel.git
-      targetRevision: aula-05
+      targetRevision: aula-06
       ref: values
   destination:
     server: https://kubernetes.default.svc

@@ -12,7 +12,7 @@ spec:
   project: cnpj-intel
   source:
     repoURL: https://github.com/1cadumagalhaes/cnpj_intel.git
-    targetRevision: aula-05
+    targetRevision: aula-06
     path: infra/warehouse
     directory:
       exclude: "*.patch.yaml"
