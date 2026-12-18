@@ -27,6 +27,7 @@ from cnpj_intel.lab.config import (
 from cnpj_intel.lab.secrets import (
     apply_k8s_secret,
     build_airflow_secrets,
+    build_postgres_exporter_secret,
     build_warehouse_secrets,
     ensure_local_secrets,
 )
@@ -214,8 +215,16 @@ def deploy_fundamentals(paths: LabPaths, secrets: Mapping[str, str]) -> None:
 
 
 def deploy_observability(paths: LabPaths, secrets: Mapping[str, str]) -> None:
-    """Deploy Prometheus, kube-state-metrics, dashboards, and Grafana 8.11.3."""
-    for manifest in ("prometheus.yaml", "kube-state-metrics.yaml", "dashboards.yaml"):
+    """Deploy Prometheus, kube-state-metrics, postgres-exporter, dashboards, and Grafana 8.11.3."""
+    _kubectl(paths, ["apply", "-f", str(paths.root / "infra/observability/prometheus.yaml")])
+    apply_k8s_secret(
+        paths.kubeconfig,
+        KUBE_CONTEXT,
+        "monitoring",
+        "postgres-exporter-auth",
+        build_postgres_exporter_secret(secrets),
+    )
+    for manifest in ("kube-state-metrics.yaml", "postgres-exporter.yaml", "dashboards.yaml"):
         _kubectl(paths, ["apply", "-f", str(paths.root / "infra/observability" / manifest)])
     _kubectl(paths, ["-n", "monitoring", "rollout", "restart", "deployment/prometheus"])
     apply_k8s_secret(
@@ -270,6 +279,7 @@ def deploy_observability(paths: LabPaths, secrets: Mapping[str, str]) -> None:
 
     _rollout_status(paths, "monitoring", "deployment/prometheus")
     _rollout_status(paths, "monitoring", "deployment/kube-state-metrics")
+    _rollout_status(paths, "monitoring", "deployment/postgres-exporter")
     _rollout_status(paths, "monitoring", "deployment/grafana")
 
 
@@ -320,6 +330,13 @@ def _ensure_platform_secrets(paths: LabPaths, secrets: Mapping[str, str]) -> Non
         "monitoring",
         "grafana-admin-auth",
         {"admin-user": "admin", "admin-password": secrets["grafana-admin-password"]},
+    )
+    apply_k8s_secret(
+        paths.kubeconfig,
+        KUBE_CONTEXT,
+        "monitoring",
+        "postgres-exporter-auth",
+        build_postgres_exporter_secret(secrets),
     )
 
 

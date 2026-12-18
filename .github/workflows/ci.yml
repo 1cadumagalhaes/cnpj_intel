@@ -91,6 +91,7 @@ jobs:
             infra/fundamentals/namespace.yaml \
             infra/observability/prometheus.yaml \
             infra/observability/kube-state-metrics.yaml \
+            infra/observability/postgres-exporter.yaml \
             infra/observability/dashboards.yaml \
             infra/argo/demo/namespace.yaml \
             infra/argo/argocd-ui.yaml

@@ -151,6 +151,17 @@ def build_warehouse_secrets(values: Mapping[str, str]) -> dict[str, dict[str, st
     }
 
 
+def build_postgres_exporter_secret(values: Mapping[str, str]) -> dict[str, str]:
+    """Build the `postgres-exporter-auth` Secret payload for namespace `monitoring`."""
+    password = quote(values["postgres-password"], safe="")
+    return {
+        "dsn": (
+            f"postgresql://postgres:{password}"
+            "@postgres.data.svc.cluster.local:5432/postgres?sslmode=disable"
+        )
+    }
+
+
 def build_airflow_secrets(values: Mapping[str, str]) -> dict[str, dict[str, str]]:
     """Build Secret payloads for namespace `airflow`."""
     airflow_pw = quote(values["airflow-db-password"], safe="")

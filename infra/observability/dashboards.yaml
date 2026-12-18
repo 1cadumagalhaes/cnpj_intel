@@ -24,6 +24,7 @@ data:
         {"title": "CNPJ Mart", "type": "link", "url": "/d/cnpj-demo", "icon": "dashboard"},
         {"title": "Airflow — Saúde", "type": "link", "url": "/d/airflow-health", "icon": "dashboard"},
         {"title": "Kubernetes — Saúde", "type": "link", "url": "/d/kubernetes-health", "icon": "dashboard"},
+        {"title": "PostgreSQL — Saúde", "type": "link", "url": "/d/postgres-health", "icon": "dashboard"},
         {"title": "Runbook (GUIA.md)", "type": "link", "url": "https://github.com/1cadumagalhaes/cnpj_intel/blob/main/GUIA.md#observabilidade", "icon": "doc", "targetBlank": true}
       ],
       "templating": {
@@ -590,6 +591,7 @@ data:
         {"title": "CNPJ Mart", "type": "link", "url": "/d/cnpj-demo", "icon": "dashboard"},
         {"title": "Airflow — Saúde", "type": "link", "url": "/d/airflow-health", "icon": "dashboard"},
         {"title": "Kubernetes — Saúde", "type": "link", "url": "/d/kubernetes-health", "icon": "dashboard"},
+        {"title": "PostgreSQL — Saúde", "type": "link", "url": "/d/postgres-health", "icon": "dashboard"},
         {"title": "Runbook (GUIA.md)", "type": "link", "url": "https://github.com/1cadumagalhaes/cnpj_intel/blob/main/GUIA.md#observabilidade", "icon": "doc", "targetBlank": true}
       ],
       "templating": {
@@ -1145,6 +1147,715 @@ data:
             }
           ],
           "gridPos": {"h": 11, "w": 12, "x": 12, "y": 29}
+        }
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-health-dashboard
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+data:
+  postgres-health.json: |
+    {
+      "uid": "postgres-health",
+      "title": "PostgreSQL — Saúde & Warehouse",
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "30s",
+      "timezone": "browser",
+      "graphTooltip": 1,
+      "time": {"from": "now-30m", "to": "now"},
+      "editable": false,
+      "tags": ["postgres", "postgresql", "cnpj-intel", "use", "saude"],
+      "links": [
+        {"title": "CNPJ Mart", "type": "link", "url": "/d/cnpj-demo", "icon": "dashboard"},
+        {"title": "Airflow — Saúde", "type": "link", "url": "/d/airflow-health", "icon": "dashboard"},
+        {"title": "Kubernetes — Saúde", "type": "link", "url": "/d/kubernetes-health", "icon": "dashboard"},
+        {"title": "PostgreSQL — Saúde", "type": "link", "url": "/d/postgres-health", "icon": "dashboard"},
+        {
+          "title": "Runbook (GUIA.md)",
+          "type": "link",
+          "url": "https://github.com/1cadumagalhaes/cnpj_intel/blob/main/GUIA.md#observabilidade",
+          "icon": "doc",
+          "targetBlank": true
+        }
+      ],
+      "templating": {
+        "list": [
+          {
+            "name": "datasource",
+            "label": "Datasource",
+            "type": "datasource",
+            "query": "prometheus",
+            "current": {"selected": true, "text": "Prometheus", "value": "prometheus"},
+            "hide": 0,
+            "refresh": 1
+          },
+          {
+            "name": "datname",
+            "label": "Banco",
+            "type": "query",
+            "datasource": {"type": "prometheus", "uid": "${datasource}"},
+            "query": {
+              "query": "label_values(pg_stat_database_numbackends{datname!~\"template.*\"}, datname)",
+              "refId": "StandardVariableQuery"
+            },
+            "refresh": 2,
+            "multi": true,
+            "includeAll": true,
+            "allValue": ".*",
+            "current": {
+              "selected": true,
+              "text": ["All"],
+              "value": ["$__all"]
+            },
+            "sort": 1,
+            "description": "All (.*) inclui todos os bancos, exceto template*"
+          }
+        ]
+      },
+      "panels": [
+        {
+          "id": 100,
+          "type": "row",
+          "title": "Visão Geral — USE",
+          "collapsed": false,
+          "gridPos": {"h": 1, "w": 24, "x": 0, "y": 0}
+        },
+        {
+          "id": 1,
+          "type": "stat",
+          "title": "PostgreSQL (pg_up)",
+          "description": "Exporter alcança o PostgreSQL (1 = UP, 0 = DOWN)",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "targets": [
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "max(pg_up)",
+              "legendFormat": "pg_up",
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 0,
+              "noValue": "—",
+              "mappings": [
+                {
+                  "type": "value",
+                  "options": {"1": {"text": "OK (UP)", "color": "green", "index": 0}, "0": {"text": "DOWN", "color": "red", "index": 1}}
+                }
+              ],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [{"color": "red", "value": null}, {"color": "green", "value": 1}]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": ["lastNotNull"],
+              "fields": "",
+              "values": false
+            },
+            "orientation": "auto",
+            "textMode": "value",
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto"
+          },
+          "gridPos": {"h": 4, "w": 4, "x": 0, "y": 1}
+        },
+        {
+          "id": 2,
+          "type": "stat",
+          "title": "Conexões Ativas",
+          "description": "Backends ativos nos bancos selecionados",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "targets": [
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum(pg_stat_database_numbackends{datname=~\"$datname\"})",
+              "legendFormat": "Conexões",
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 0,
+              "noValue": "—",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [{"color": "green", "value": null}, {"color": "yellow", "value": 60}, {"color": "red", "value": 80}]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": ["lastNotNull"],
+              "fields": "",
+              "values": false
+            },
+            "orientation": "auto",
+            "textMode": "value",
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto"
+          },
+          "gridPos": {"h": 4, "w": 4, "x": 4, "y": 1}
+        },
+        {
+          "id": 3,
+          "type": "stat",
+          "title": "Uso de max_connections",
+          "description": "Conexões ativas / max_connections",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "targets": [
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum(pg_stat_database_numbackends{datname=~\"$datname\"}) / max(pg_settings_max_connections)",
+              "legendFormat": "Uso",
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "decimals": 1,
+              "noValue": "—",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [{"color": "green", "value": null}, {"color": "yellow", "value": 0.7}, {"color": "red", "value": 0.85}]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": ["lastNotNull"],
+              "fields": "",
+              "values": false
+            },
+            "orientation": "auto",
+            "textMode": "value",
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto"
+          },
+          "gridPos": {"h": 4, "w": 4, "x": 8, "y": 1}
+        },
+        {
+          "id": 4,
+          "type": "stat",
+          "title": "Cache Hit Ratio",
+          "description": "Blocos servidos do cache / (cache + disco)",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "targets": [
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum(rate(pg_stat_database_blks_hit{datname=~\"$datname\"}[$__rate_interval])) / (sum(rate(pg_stat_database_blks_hit{datname=~\"$datname\"}[$__rate_interval])) + sum(rate(pg_stat_database_blks_read{datname=~\"$datname\"}[$__rate_interval])))",
+              "legendFormat": "Hit ratio",
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "decimals": 1,
+              "noValue": "—",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [{"color": "red", "value": null}, {"color": "yellow", "value": 0.9}, {"color": "green", "value": 0.99}]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": ["lastNotNull"],
+              "fields": "",
+              "values": false
+            },
+            "orientation": "auto",
+            "textMode": "value",
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto"
+          },
+          "gridPos": {"h": 4, "w": 4, "x": 12, "y": 1}
+        },
+        {
+          "id": 5,
+          "type": "stat",
+          "title": "Deadlocks (Total)",
+          "description": "Menor é melhor",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "targets": [
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum(pg_stat_database_deadlocks{datname=~\"$datname\"})",
+              "legendFormat": "Deadlocks",
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 0,
+              "noValue": "—",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": ["lastNotNull"],
+              "fields": "",
+              "values": false
+            },
+            "orientation": "auto",
+            "textMode": "value",
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto"
+          },
+          "gridPos": {"h": 4, "w": 4, "x": 16, "y": 1}
+        },
+        {
+          "id": 6,
+          "type": "stat",
+          "title": "Tamanho Total (DBs)",
+          "description": "Soma de pg_database_size_bytes dos bancos selecionados",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "targets": [
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum(pg_database_size_bytes{datname=~\"$datname\"})",
+              "legendFormat": "Tamanho",
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes",
+              "decimals": 1,
+              "noValue": "—",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [{"color": "green", "value": null}]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": ["lastNotNull"],
+              "fields": "",
+              "values": false
+            },
+            "orientation": "auto",
+            "textMode": "value",
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto"
+          },
+          "gridPos": {"h": 4, "w": 4, "x": 20, "y": 1}
+        },
+        {
+          "id": 101,
+          "type": "row",
+          "title": "Transações, Tuplas e I/O",
+          "collapsed": false,
+          "gridPos": {"h": 1, "w": 24, "x": 0, "y": 5}
+        },
+        {
+          "id": 7,
+          "type": "timeseries",
+          "title": "Transações por Segundo (Commits vs Rollbacks)",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "targets": [
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum(rate(pg_stat_database_xact_commit{datname=~\"$datname\"}[$__rate_interval]))",
+              "legendFormat": "Commits/s",
+              "refId": "A"
+            },
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum(rate(pg_stat_database_xact_rollback{datname=~\"$datname\"}[$__rate_interval]))",
+              "legendFormat": "Rollbacks/s",
+              "refId": "B"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "decimals": 2,
+              "min": 0,
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 15,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": ["lastNotNull", "mean", "max"],
+              "showLegend": true
+            },
+            "tooltip": {"mode": "multi", "sort": "desc"}
+          },
+          "gridPos": {"h": 9, "w": 12, "x": 0, "y": 6}
+        },
+        {
+          "id": 8,
+          "type": "timeseries",
+          "title": "Tuplas por Segundo (Leitura vs Escrita)",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "targets": [
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum(rate(pg_stat_database_tup_fetched{datname=~\"$datname\"}[$__rate_interval]))",
+              "legendFormat": "Fetched",
+              "refId": "A"
+            },
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum(rate(pg_stat_database_tup_inserted{datname=~\"$datname\"}[$__rate_interval]))",
+              "legendFormat": "Inserted",
+              "refId": "B"
+            },
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum(rate(pg_stat_database_tup_updated{datname=~\"$datname\"}[$__rate_interval]))",
+              "legendFormat": "Updated",
+              "refId": "C"
+            },
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum(rate(pg_stat_database_tup_deleted{datname=~\"$datname\"}[$__rate_interval]))",
+              "legendFormat": "Deleted",
+              "refId": "D"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "decimals": 2,
+              "min": 0,
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 15,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": ["lastNotNull", "mean", "max"],
+              "showLegend": true
+            },
+            "tooltip": {"mode": "multi", "sort": "desc"}
+          },
+          "gridPos": {"h": 9, "w": 12, "x": 12, "y": 6}
+        },
+        {
+          "id": 102,
+          "type": "row",
+          "title": "Conexões e I/O",
+          "collapsed": false,
+          "gridPos": {"h": 1, "w": 24, "x": 0, "y": 15}
+        },
+        {
+          "id": 9,
+          "type": "timeseries",
+          "title": "Conexões por Banco vs Limite",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "targets": [
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum by (datname) (pg_stat_database_numbackends{datname=~\"$datname\"})",
+              "legendFormat": "{{datname}}",
+              "refId": "A"
+            },
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "max(pg_settings_max_connections)",
+              "legendFormat": "max_connections",
+              "refId": "B"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 0,
+              "min": 0,
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 15,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": ["lastNotNull", "mean", "max"],
+              "showLegend": true
+            },
+            "tooltip": {"mode": "multi", "sort": "desc"}
+          },
+          "gridPos": {"h": 9, "w": 12, "x": 0, "y": 16}
+        },
+        {
+          "id": 10,
+          "type": "timeseries",
+          "title": "Blocos em Cache vs Disco e Spill Temporário",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "targets": [
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum(rate(pg_stat_database_blks_hit{datname=~\"$datname\"}[$__rate_interval]))",
+              "legendFormat": "Cache hit (blocos/s)",
+              "refId": "A"
+            },
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum(rate(pg_stat_database_blks_read{datname=~\"$datname\"}[$__rate_interval]))",
+              "legendFormat": "Disco (blocos/s)",
+              "refId": "B"
+            },
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum(rate(pg_stat_database_temp_bytes{datname=~\"$datname\"}[$__rate_interval]))",
+              "legendFormat": "Spill temporário",
+              "refId": "C"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 2,
+              "min": 0,
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 15,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": [
+              {
+                "matcher": {"id": "byName", "options": "Spill temporário"},
+                "properties": [{"id": "unit", "value": "Bps"}, {"id": "custom.axisPlacement", "value": "right"}]
+              }
+            ]
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": ["lastNotNull", "mean", "max"],
+              "showLegend": true
+            },
+            "tooltip": {"mode": "multi", "sort": "desc"}
+          },
+          "gridPos": {"h": 9, "w": 12, "x": 12, "y": 16}
+        },
+        {
+          "id": 103,
+          "type": "row",
+          "title": "Tamanho e Saúde por Banco",
+          "collapsed": false,
+          "gridPos": {"h": 1, "w": 24, "x": 0, "y": 25}
+        },
+        {
+          "id": 11,
+          "type": "bargauge",
+          "title": "Tamanho por Banco (Bytes)",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "targets": [
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sort_desc(pg_database_size_bytes{datname=~\"$datname\"})",
+              "legendFormat": "{{datname}}",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes",
+              "decimals": 1,
+              "min": 0,
+              "noValue": "—",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {"color": "green", "value": null},
+                  {"color": "yellow", "value": 536870912},
+                  {"color": "red", "value": 1073741824}
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "orientation": "horizontal",
+            "displayMode": "gradient",
+            "valueMode": "color",
+            "namePlacement": "top",
+            "showUnfilled": true,
+            "reduceOptions": {
+              "calcs": ["lastNotNull"],
+              "fields": "",
+              "values": false
+            }
+          },
+          "gridPos": {"h": 9, "w": 12, "x": 0, "y": 26}
+        },
+        {
+          "id": 12,
+          "type": "table",
+          "title": "Saúde por Banco",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "targets": [
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum by (datname) (pg_stat_database_numbackends{datname=~\"$datname\"})",
+              "legendFormat": "",
+              "refId": "A",
+              "format": "table",
+              "instant": true
+            },
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum by (datname) (pg_database_size_bytes{datname=~\"$datname\"})",
+              "legendFormat": "",
+              "refId": "B",
+              "format": "table",
+              "instant": true
+            },
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum by (datname) (rate(pg_stat_database_blks_hit{datname=~\"$datname\"}[$__rate_interval])) / (sum by (datname) (rate(pg_stat_database_blks_hit{datname=~\"$datname\"}[$__rate_interval])) + sum by (datname) (rate(pg_stat_database_blks_read{datname=~\"$datname\"}[$__rate_interval])))",
+              "legendFormat": "",
+              "refId": "C",
+              "format": "table",
+              "instant": true
+            },
+            {
+              "datasource": {"type": "prometheus", "uid": "${datasource}"},
+              "expr": "sum by (datname) (pg_stat_database_deadlocks{datname=~\"$datname\"})",
+              "legendFormat": "",
+              "refId": "D",
+              "format": "table",
+              "instant": true
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {"noValue": "—"},
+            "overrides": [
+              {
+                "matcher": {"id": "byName", "options": "Banco"},
+                "properties": [{"id": "custom.width", "value": 220}]
+              },
+              {
+                "matcher": {"id": "byName", "options": "Conexões"},
+                "properties": [
+                  {"id": "unit", "value": "short"},
+                  {"id": "decimals", "value": 0},
+                  {"id": "custom.align", "value": "right"},
+                  {"id": "custom.width", "value": 120}
+                ]
+              },
+              {
+                "matcher": {"id": "byName", "options": "Tamanho"},
+                "properties": [
+                  {"id": "unit", "value": "bytes"},
+                  {"id": "decimals", "value": 1},
+                  {"id": "custom.align", "value": "right"},
+                  {"id": "custom.width", "value": 150}
+                ]
+              },
+              {
+                "matcher": {"id": "byName", "options": "Cache Hit %"},
+                "properties": [
+                  {"id": "unit", "value": "percentunit"},
+                  {"id": "decimals", "value": 1},
+                  {"id": "custom.align", "value": "right"},
+                  {"id": "custom.width", "value": 130}
+                ]
+              },
+              {
+                "matcher": {"id": "byName", "options": "Deadlocks"},
+                "properties": [
+                  {"id": "unit", "value": "short"},
+                  {"id": "decimals", "value": 0},
+                  {"id": "custom.align", "value": "right"},
+                  {"id": "custom.width", "value": 120}
+                ]
+              }
+            ]
+          },
+          "options": {
+            "showHeader": true,
+            "sortBy": [{"displayName": "Tamanho", "desc": true}]
+          },
+          "transformations": [
+            {"id": "merge", "options": {}},
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": {"Time": true},
+                "renameByName": {
+                  "datname": "Banco",
+                  "Value #A": "Conexões",
+                  "Value #B": "Tamanho",
+                  "Value #C": "Cache Hit %",
+                  "Value #D": "Deadlocks"
+                }
+              }
+            }
+          ],
+          "gridPos": {"h": 9, "w": 12, "x": 12, "y": 26}
         }
       ]
     }
