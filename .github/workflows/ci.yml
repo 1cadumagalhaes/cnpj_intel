@@ -104,7 +104,8 @@ jobs:
             infra/observability/dashboards.yaml \
             infra/argo/demo/namespace.yaml \
             infra/argo/executor-rbac.yaml \
-            infra/argo/argocd-ui.yaml
+            infra/argo/argocd-ui.yaml \
+            infra/argo/argo-workflows-ui.yaml
 
           kubeconform -strict -ignore-missing-schemas -summary \
             infra/argo/root-app.yaml \

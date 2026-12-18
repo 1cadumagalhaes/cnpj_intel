@@ -1069,13 +1069,17 @@ def test_tailnet_urls_labels_known_ports() -> None:
 
 
 def test_ports_for_modules_includes_argo_ui_18443() -> None:
-    assert ports_for_modules(["airflow", "argo"]) == [18080, 18443]
-    assert tailnet_urls([18443], "host.ts.net") == [("Argo CD UI", "https://host.ts.net:18443")]
+    assert ports_for_modules(["airflow", "argo"]) == [18080, 18443, 12746]
+    assert tailnet_urls([18443, 12746], "host.ts.net") == [
+        ("Argo CD UI", "https://host.ts.net:18443"),
+        ("Argo Workflows UI", "https://host.ts.net:12746"),
+    ]
 
 
 def test_local_urls_and_default_ports_include_argocd_ui() -> None:
     assert ("Argo CD UI", "http://127.0.0.1:18443") in LOCAL_URLS
-    assert DEFAULT_PORTS == (18080, 18081, 13000, 19090, 18443, 5111)
+    assert ("Argo Workflows UI", "http://127.0.0.1:12746") in LOCAL_URLS
+    assert DEFAULT_PORTS == (18080, 18081, 13000, 19090, 18443, 12746, 5111)
 
 
 def test_build_and_push_image_tags_latest_and_pushes_it(
@@ -1166,12 +1170,15 @@ def test_deploy_argo_ensures_secrets_ui_workflows_and_root_app(
     ]
     names = [Path(item).name for item in applied]
     assert names[0] == "argocd-install.yaml"
-    assert names[-2:] == ["executor-rbac.yaml", "root-app.yaml"]
+    assert names[-3:] == ["executor-rbac.yaml", "argo-workflows-ui.yaml", "root-app.yaml"]
     assert any(name.startswith("workflows-") for name in names)
     assert not any("demo/namespace.yaml" in item for item in applied)
     ui_apply = next(args for args in kubectl_args if "argocd-ui.yaml" in " ".join(args))
     assert "--server-side" in ui_apply
     assert "--force-conflicts" in ui_apply
+    wf_ui_apply = next(args for args in kubectl_args if "argo-workflows-ui.yaml" in " ".join(args))
+    assert "--server-side" in wf_ui_apply
+    assert "--force-conflicts" in wf_ui_apply
     assert ["-n", "argocd", "rollout", "restart", "deployment/argocd-server"] in kubectl_args
     waits = [args for args in kubectl_args if "wait" in args]
     assert any("--for=condition=Available" in args for args in waits)
@@ -1180,6 +1187,7 @@ def test_deploy_argo_ensures_secrets_ui_workflows_and_root_app(
         ("argocd", "deployment/argocd-server"),
         ("argocd", "statefulset/argocd-application-controller"),
         ("argocd", "deployment/argocd-server"),
+        ("argo", "deployment/argo-server"),
     ]
 
     def idx(kind: str, needle: str) -> int:
@@ -1199,10 +1207,12 @@ def test_deploy_argo_ensures_secrets_ui_workflows_and_root_app(
         for i, (ev_kind, detail) in enumerate(events)
         if ev_kind == "rollout" and detail == "argocd/deployment/argocd-server"
     )
+    wf_ui_i = idx("kubectl", "argo-workflows-ui.yaml")
+    wf_rollout_i = idx("rollout", "argo/deployment/argo-server")
     root_i = idx("kubectl", "root-app.yaml")
 
     assert install_i < wait_i < first_rollout_i < controller_i < ui_i < restart_i
-    assert restart_i < second_rollout_i < root_i
+    assert restart_i < second_rollout_i < wf_ui_i < wf_rollout_i < root_i
 
 
 def test_smoke_argo_checks_ui_applications_and_workflow(
@@ -1215,6 +1225,7 @@ def test_smoke_argo_checks_ui_applications_and_workflow(
     secret_encoded = encoded
     session_status = 200
     session_body: dict[str, object] = {"token": "jwt-session-token"}
+    wf_ui_status = 200
 
     def fake_get(url: str, **_kwargs: object) -> _FakeResponse:
         urls.append(url)
@@ -1222,7 +1233,11 @@ def test_smoke_argo_checks_ui_applications_and_workflow(
             return _FakeResponse({}, status_code=200)
         if url.endswith("/api/version"):
             return _FakeResponse({"Version": "v3.6.4"})
-        raise AssertionError(f"unexpected Argo CD URL: {url}")
+        if url == "http://127.0.0.1:12746/":
+            return _FakeResponse({}, status_code=wf_ui_status)
+        if url == "http://127.0.0.1:12746/api/v1/version":
+            return _FakeResponse({"version": "v4.1.7"})
+        raise AssertionError(f"unexpected Argo URL: {url}")
 
     def fake_post(url: str, **_kwargs: object) -> _FakeResponse:
         assert url == "http://127.0.0.1:18443/api/v1/session"
@@ -1271,10 +1286,13 @@ def test_smoke_argo_checks_ui_applications_and_workflow(
     summary = smoke_argo(paths)
     assert "http://127.0.0.1:18443/healthz?full=true" in urls
     assert "http://127.0.0.1:18443/api/version" in urls
+    assert "http://127.0.0.1:12746/" in urls
+    assert "http://127.0.0.1:12746/api/v1/version" in urls
     assert session_payloads == [{"username": "admin", "password": "argo-admin-pw"}]
     assert any("argocd-initial-admin-secret" in args for args in kubectl_calls)
     assert "v3.6.4" in summary
     assert "6 Applications" in summary
+    assert "Argo Workflows v4.1.7 UI OK" in summary
     assert "Workflow smoke-wf Succeeded" in summary
     assert "argo-admin-pw" not in summary
     assert "jwt-session-token" not in summary
@@ -1300,6 +1318,15 @@ def test_smoke_argo_checks_ui_applications_and_workflow(
     with pytest.raises(LabError, match="base64"):
         smoke_argo(paths)
     secret_encoded = encoded
+
+    # falha na Argo Workflows UI (porta 12746)
+    wf_ui_status = 503
+    ticks = iter([0, 0, 0, 0, 61])
+    monkeypatch.setattr(lab_smoke.time, "monotonic", lambda: float(next(ticks, 10_000)))
+    monkeypatch.setattr(lab_smoke.time, "sleep", lambda _s: None)
+    with pytest.raises(LabError, match="12746"):
+        smoke_argo(paths)
+    wf_ui_status = 200
 
     # aplicações faltando
     applications["items"] = applications["items"][:-1]
@@ -1332,8 +1359,10 @@ def test_cnpj_lab_status_show_passwords_reads_argocd_secret(
     assert "argo-admin-pw" in shown.stdout
     assert any("argocd-initial-admin-secret" in " ".join(cmd) for cmd in calls)
     assert "Argo CD UI: http://127.0.0.1:18443" in shown.stdout
+    assert "Argo Workflows UI: http://127.0.0.1:12746" in shown.stdout
 
     hidden = runner.invoke(lab_cli.app, ["status"])
     assert hidden.exit_code == 0
     assert "argo-admin-pw" not in hidden.stdout
     assert "Argo CD UI: http://127.0.0.1:18443" in hidden.stdout
+    assert "Argo Workflows UI: http://127.0.0.1:12746" in hidden.stdout

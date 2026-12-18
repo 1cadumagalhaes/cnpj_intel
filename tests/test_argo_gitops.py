@@ -23,6 +23,48 @@ def test_cluster_exposes_argocd_ui_on_18443() -> None:
     assert ports["127.0.0.1:18443:8443"] == ["loadbalancer"]
 
 
+def test_cluster_exposes_argo_workflows_ui_on_12746() -> None:
+    cluster = yaml.safe_load((REPO_ROOT / "infra/k3d/cluster.yaml").read_text(encoding="utf-8"))
+    ports = {entry["port"]: entry.get("nodeFilters") for entry in cluster["ports"]}
+    assert ports["127.0.0.1:12746:2746"] == ["loadbalancer"]
+
+
+def test_argo_workflows_ui_manifest_exposes_loadbalancer_service() -> None:
+    (service,) = _load_docs("infra/argo/argo-workflows-ui.yaml")
+    assert service["apiVersion"] == "v1"
+    assert service["kind"] == "Service"
+    assert service["metadata"]["name"] == "argo-workflows-ui"
+    assert service["metadata"]["namespace"] == "argo"
+    assert service["metadata"]["labels"] == {
+        "app.kubernetes.io/part-of": "argo-workflows",
+        "app.kubernetes.io/owner": "cnpj-intel",
+    }
+    spec = service["spec"]
+    assert spec["type"] == "LoadBalancer"
+    assert spec["selector"] == {"app": "argo-server"}
+    assert spec["ports"] == [{"name": "http", "port": 2746, "targetPort": 2746, "protocol": "TCP"}]
+
+
+def test_argo_workflows_kustomization_patches_argo_server_http_without_login() -> None:
+    kustomization = yaml.safe_load(
+        (REPO_ROOT / "infra/argo/workflows-install/kustomization.yaml").read_text(encoding="utf-8")
+    )
+    patches = kustomization["patches"]
+    assert len(patches) == 1
+    patch_entry = patches[0]
+    assert patch_entry["target"] == {
+        "group": "apps",
+        "version": "v1",
+        "kind": "Deployment",
+        "name": "argo-server",
+    }
+    patch_doc = yaml.safe_load(patch_entry["patch"])
+    containers = patch_doc["spec"]["template"]["spec"]["containers"]
+    server = next(c for c in containers if c["name"] == "argo-server")
+    assert server["args"] == ["server", "--namespaced", "--auth-mode=server", "--secure=false"]
+    assert server["readinessProbe"] == {"httpGet": {"scheme": "HTTP"}}
+
+
 def test_airflow_migration_job_is_argocd_sync_hook_with_delete_policy() -> None:
     values = yaml.safe_load((REPO_ROOT / "infra/airflow/values.yaml").read_text(encoding="utf-8"))
     annotations = values["migrateDatabaseJob"]["jobAnnotations"]

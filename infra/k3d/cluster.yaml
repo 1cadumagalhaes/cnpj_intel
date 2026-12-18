@@ -22,6 +22,9 @@ ports:
   - port: 127.0.0.1:18443:8443
     nodeFilters:
       - loadbalancer
+  - port: 127.0.0.1:12746:2746
+    nodeFilters:
+      - loadbalancer
 volumes:
   - volume: __DAGS_PATH__:/var/lib/cnpj-dags
     nodeFilters:

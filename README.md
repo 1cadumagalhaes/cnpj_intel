@@ -50,13 +50,14 @@ Com o laboratório no ar (`uv run cnpj-lab up --modules all`), os serviços fica
 | Grafana | `http://127.0.0.1:13000` | usuário `admin`; dashboards `/d/cnpj-demo`, `/d/airflow-health`, `/d/kubernetes-health` e `/d/postgres-health` |
 | Prometheus | `http://127.0.0.1:19090` | métricas e regras de alerta |
 | Argo CD UI | `http://127.0.0.1:18443` | usuário `admin`; senha inicial no Secret `argocd/argocd-initial-admin-secret` |
+| Argo Workflows UI | `http://127.0.0.1:12746` | sem login (`--auth-mode=server --secure=false`, HTTP local) |
 | Registry OCI local | `127.0.0.1:5111` | imagens do lab |
 
 ```bash
 uv run cnpj-lab status                     # pods, consumo, URLs e caminhos das senhas
 uv run cnpj-lab status --show-passwords    # imprime também as senhas locais e a do admin do Argo CD
-uv run cnpj-lab tailnet                    # publica core + observability + Argo CD UI (18443) via `tailscale serve`
-uv run cnpj-lab smoke --target argo        # valida /healthz, /api/version, Applications e Workflow
+uv run cnpj-lab tailnet                    # publica core + observability + Argo (18443, 12746) via `tailscale serve`
+uv run cnpj-lab smoke --target argo        # valida Argo CD (18443), Argo Workflows UI (12746), Applications e Workflow
 ```
 
 ### Observabilidade do PostgreSQL
@@ -71,6 +72,7 @@ O `postgres-exporter` (`v0.17.1`, `quay.io/prometheuscommunity/postgres-exporter
 O Argo CD `v3.6.4` é instalado no namespace `argocd` e se autogere pelo Git (App-of-Apps):
 
 - `infra/argo/argocd-ui.yaml` — ConfigMap `argocd-cmd-params-cm` (`server.insecure: "true"`) e Service `argocd-ui` (`LoadBalancer`, `8443 → 8080`), publicado em `127.0.0.1:18443` pelo mapeamento `18443:8443` do `infra/k3d/cluster.yaml`.
+- `infra/argo/workflows-install/kustomization.yaml` + `infra/argo/argo-workflows-ui.yaml` — patch no `Deployment/argo-server` (`--auth-mode=server --secure=false` e `readinessProbe.httpGet.scheme: HTTP`) e Service `argo-workflows-ui` (`LoadBalancer`, `2746 → 2746`), publicado em `127.0.0.1:12746`. Quem já subiu o cluster na Aula 5 deve recriá-lo (`uv run cnpj-lab down && uv run cnpj-lab up --modules all`) para abrir a porta `12746` no loadbalancer do `k3d` (ou usar `kubectl -n argo port-forward svc/argo-workflows-ui 12746:2746`).
 - `infra/argo/root-app.yaml` — Application `cnpj-platform` que sincroniza o diretório `infra/argo/apps` do branch corrente.
 - `infra/argo/apps/project.yaml` — AppProject `cnpj-intel` com os repositórios (Git + charts Helm) e namespaces permitidos.
 - `infra/argo/apps/{warehouse,airflow,monitoring,grafana,demo}.yaml` — Applications filhas por sync-wave: `0` (`cnpj-warehouse`), `1` (`cnpj-airflow`, `cnpj-monitoring`, `cnpj-grafana`) e `2` (`cnpj-argo-demo`).
@@ -103,7 +105,7 @@ O `Makefile` é fino, só embrulha as CLIs: `setup`, `lint`, `fmt`, `typecheck`,
 
 - **KEDA `2.17.2`** escalando workers a partir da fila no PostgreSQL.
 - **Prometheus `v2.55.1`** + **Grafana `11.6.0`** (chart `8.11.3`), scrapeando `airflow-statsd`, `kube-state-metrics` (`kube-state-metrics.monitoring.svc:8080`) e o kubelet via proxy do API server (`kubernetes-kubelet-resource`), com alertas de CNPJ, de import de DAG e de `OOMKilled`. Três dashboards: CNPJ Mart (`/d/cnpj-demo`), **Airflow — Saúde & Execução** (`/d/airflow-health`) e **Kubernetes — Saúde do Cluster** (`/d/kubernetes-health`).
-- **Argo CD `v3.6.4`** com UI em `http://127.0.0.1:18443` e GitOps App-of-Apps (`infra/argo/root-app.yaml` → `infra/argo/apps`) + **Argo Workflows `v4.1.7`**.
+- **Argo CD `v3.6.4`** com UI em `http://127.0.0.1:18443` e GitOps App-of-Apps (`infra/argo/root-app.yaml` → `infra/argo/apps`) + **Argo Workflows `v4.1.7`** com Web UI sem login em `http://127.0.0.1:12746`.
 
 ## DAGs
 
@@ -142,6 +144,8 @@ kubectl -n airflow set env deploy/airflow-dag-processor CNPJ_SIMULAR_IMPORT_ERRO
 | WhoDB (SQL) | <http://127.0.0.1:18081> |
 | Grafana | <http://127.0.0.1:13000/d/cnpj-demo> (também `/d/airflow-health` e `/d/kubernetes-health`) |
 | Prometheus | <http://127.0.0.1:19090> |
+| Argo CD UI | <http://127.0.0.1:18443> |
+| Argo Workflows UI | <http://127.0.0.1:12746> |
 | Registry OCI local | `127.0.0.1:5111` |
 
 As senhas geradas ficam em `.local/secrets/` com permissão `0600`. O `cnpj-lab status` mostra os caminhos.
