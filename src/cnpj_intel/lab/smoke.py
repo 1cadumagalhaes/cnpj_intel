@@ -836,7 +836,7 @@ def smoke_argo(paths: LabPaths) -> str:
     if phase != "Succeeded":
         raise LabError(f"Argo Workflow {wf_name} did not succeed within 180s (phase={phase!r})")
 
-    pod_name = _kubectl(
+    pod_names = _kubectl(
         paths,
         [
             "get",
@@ -846,15 +846,20 @@ def smoke_argo(paths: LabPaths) -> str:
             "-l",
             f"workflows.argoproj.io/workflow={wf_name}",
             "-o",
-            "jsonpath={.items[0].metadata.name}",
+            "jsonpath={.items[*].metadata.name}",
         ],
-    ).stdout.strip()
-    if not pod_name:
-        raise LabError(f"No pod found for succeeded Workflow {wf_name}")
+    ).stdout.split()
+    if len(pod_names) < 3:
+        raise LabError(f"Expected >= 3 pods for DAG Workflow {wf_name}, got {pod_names}")
 
-    logs = _kubectl(paths, ["logs", "-n", "argo", pod_name, "-c", "main"]).stdout
-    if "argo-workflows-local-proof: ok" not in logs:
-        raise LabError(f"Expected proof line missing from {pod_name} logs: {logs!r}")
+    combined_logs = "\n".join(
+        _kubectl(paths, ["logs", "-n", "argo", pod_name, "-c", "main"]).stdout
+        for pod_name in pod_names
+    )
+    if "argo-workflows-local-proof: ok" not in combined_logs:
+        raise LabError(
+            f"Expected proof line missing from workflow pods {pod_names} logs: {combined_logs!r}"
+        )
 
     return (
         f"argo: Argo CD {api_version} healthy; admin login OK; "
