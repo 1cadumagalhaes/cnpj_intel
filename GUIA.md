@@ -27,6 +27,24 @@ uv run cnpj-lab status
 uv run cnpj-lab status --show-passwords
 ```
 
+### Acesso pela tailnet (outra máquina / navegador do Windows)
+
+Para abrir Airflow, WhoDB, Grafana e Prometheus de outro dispositivo do seu tailnet (inclusive o navegador do Windows quando o lab roda no WSL2), publique as portas com `tailscale serve` — HTTPS por porta, sem expor nada na internet:
+
+```bash
+# Cria/atualiza as exposições (idempotente) e imprime as URLs
+uv run cnpj-lab tailnet
+
+# Só Airflow e WhoDB, ou incluir observabilidade (padrão: core,observability)
+uv run cnpj-lab tailnet --modules core
+
+# Remover as exposições
+uv run cnpj-lab tailnet --off
+```
+
+O comando exige `tailscale up` no host, MagicDNS e *HTTPS certificates* habilitados no admin do Tailscale (necessário para o certificado do `ts.net`). As URLs saem no formato `https://<host>.<tailnet>.ts.net:<porta>` — as mesmas portas do `127.0.0.1` acima.
+
+
 ---
 
 ## Setup Paralelo: Linux e Windows (WSL2 + Docker Desktop)
