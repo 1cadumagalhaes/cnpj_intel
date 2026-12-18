@@ -47,7 +47,7 @@ Com o laboratório no ar (`uv run cnpj-lab up --modules all`), os serviços fica
 |---|---|---|
 | Airflow 3 UI / API | `http://127.0.0.1:18080` | usuário `admin` |
 | WhoDB | `http://127.0.0.1:18081` | perfis `warehouse`, `airflow`, `keda_queue` |
-| Grafana | `http://127.0.0.1:13000` | usuário `admin` |
+| Grafana | `http://127.0.0.1:13000` | usuário `admin`; dashboards `/d/cnpj-demo`, `/d/airflow-health`, `/d/kubernetes-health` e `/d/postgres-health` |
 | Prometheus | `http://127.0.0.1:19090` | métricas e regras de alerta |
 | Argo CD UI | `http://127.0.0.1:18443` | usuário `admin`; senha inicial no Secret `argocd/argocd-initial-admin-secret` |
 | Registry OCI local | `127.0.0.1:5111` | imagens do lab |
@@ -58,6 +58,15 @@ uv run cnpj-lab status --show-passwords    # imprime também as senhas locais e 
 uv run cnpj-lab tailnet                    # publica core + observability + Argo CD UI (18443) via `tailscale serve`
 uv run cnpj-lab smoke --target argo        # valida /healthz, /api/version, Applications e Workflow
 ```
+
+### Observabilidade do PostgreSQL
+
+O `postgres-exporter` (`v0.17.1`, `quay.io/prometheuscommunity/postgres-exporter`, PSS `restricted`) roda em `monitoring`, scrapeado pelo Prometheus em `postgres-exporter.monitoring.svc:9187` e autenticado pelo Secret `monitoring/postgres-exporter-auth` (`dsn` derivado de `postgres-password`).
+
+- Alertas em `cnpj-platform`: `PostgresExporterDown` (`critical`) e `PostgresConnectionsHigh` (`warning`).
+- Dashboard `/d/postgres-health` — **PostgreSQL — Saúde & Warehouse** (USE + tamanho e saúde por banco).
+
+### GitOps com Argo CD (App-of-Apps)
 
 O Argo CD `v3.6.4` é instalado no namespace `argocd` e se autogere pelo Git (App-of-Apps):
 

@@ -633,6 +633,7 @@ def smoke_observability(paths: LabPaths) -> str:
         "cnpj_pipeline_mart_estabelecimentos": 0.0,
         "airflow_dagbag_size": 0.0,
         node_ready_query: 0.0,
+        "pg_up": 0.0,
     }
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
@@ -660,6 +661,7 @@ def smoke_observability(paths: LabPaths) -> str:
     metric_value = required_metrics["cnpj_pipeline_mart_estabelecimentos"]
     dagbag_size = required_metrics["airflow_dagbag_size"]
     ready_nodes = required_metrics[node_ready_query]
+    pg_up = required_metrics["pg_up"]
 
     pw_file = paths.secrets_dir / "grafana-admin-password"
     assert_no_symlinks(paths.local_dir, paths.secrets_dir, pw_file)
@@ -680,7 +682,7 @@ def smoke_observability(paths: LabPaths) -> str:
         search = client.get(f"{graf_url}/api/search", params={"type": "dash-db"})
         search.raise_for_status()
         found_uids = {item.get("uid") for item in search.json()}
-        expected_uids = {"cnpj-demo", "airflow-health", "kubernetes-health"}
+        expected_uids = {"cnpj-demo", "airflow-health", "kubernetes-health", "postgres-health"}
         missing_uids = expected_uids - found_uids
         if missing_uids:
             raise LabError(f"Grafana dashboards missing: {sorted(missing_uids)}")
@@ -717,8 +719,8 @@ def smoke_observability(paths: LabPaths) -> str:
 
     return (
         f"observability: metrics cnpj_pipeline_mart_estabelecimentos={metric_value}, "
-        f"airflow_dagbag_size={dagbag_size}, ready_nodes={ready_nodes}; "
-        f"Grafana dashboards cnpj-demo, airflow-health, kubernetes-health OK, "
+        f"airflow_dagbag_size={dagbag_size}, ready_nodes={ready_nodes}, pg_up={pg_up}; "
+        f"Grafana dashboards cnpj-demo, airflow-health, kubernetes-health, postgres-health OK, "
         f"alert={firing_name} logged to {paths.alerts_log}"
     )
 
