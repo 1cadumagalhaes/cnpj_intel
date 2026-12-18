@@ -1,0 +1,269 @@
+"""Typer CLI entrypoint for cnpj-lab (Aula 2)."""
+
+from __future__ import annotations
+
+from typing import Annotated
+
+import typer
+
+from cnpj_intel.lab.cluster import (
+    configure_default_kubeconfig,
+    delete_cluster,
+    ensure_cluster,
+    remove_default_kubeconfig,
+    remove_env_file,
+    verify_kubeconfig,
+    write_env_file,
+)
+from cnpj_intel.lab.config import (
+    KUBE_CONTEXT,
+    LOCAL_URLS,
+    LabError,
+    LabPaths,
+    assert_no_symlinks,
+    run_cmd,
+)
+from cnpj_intel.lab.deploy import deploy_modules, resolve_modules
+from cnpj_intel.lab.preflight import (
+    format_preflight_human,
+    format_preflight_json,
+    has_failures,
+    run_preflight,
+)
+from cnpj_intel.lab.secrets import SECRET_GENERATORS
+from cnpj_intel.lab.smoke import SmokeTarget, run_smoke
+from cnpj_intel.lab.tailnet import (
+    disable_serve,
+    enable_serve,
+    ports_for_modules,
+    tailnet_dns_name,
+    tailnet_urls,
+)
+
+app = typer.Typer(
+    name="cnpj-lab",
+    help="CLI local portável (Linux + WSL2) para k3d, Postgres, WhoDB e fundamentals.",
+    no_args_is_help=True,
+)
+
+
+def _fail(exc: LabError) -> None:
+    typer.secho(f"Erro: {exc}", fg=typer.colors.RED, err=True)
+    raise typer.Exit(code=1) from exc
+
+
+@app.command("preflight")
+def preflight(
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emitir diagnóstico estruturado em JSON."),
+    ] = False,
+) -> None:
+    """Validar ambiente Linux/WSL2, binários, Docker, inotify e portas locais."""
+    paths = LabPaths.from_root()
+    results = run_preflight(paths.root)
+    if json_output:
+        typer.echo(format_preflight_json(results))
+    else:
+        typer.echo(format_preflight_human(results))
+    if has_failures(results):
+        raise typer.Exit(code=1)
+
+
+@app.command("up")
+def up(
+    modules: Annotated[
+        str,
+        typer.Option(
+            "--modules",
+            help="Módulos a subir: core ou lista separada por vírgula (warehouse,fundamentals).",
+        ),
+    ] = "core",
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", "-v", help="Transmitir em tempo real a saída do k3d."),
+    ] = False,
+) -> None:
+    """Executar preflight, garantir cluster k3d isolado e implantar os módulos selecionados."""
+    paths = LabPaths.from_root()
+    results = run_preflight(paths.root)
+    if has_failures(results):
+        typer.echo(format_preflight_human(results), err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        ensure_cluster(paths, verbose=verbose)
+        deployed = deploy_modules(paths, modules)
+        default_kubeconfig = configure_default_kubeconfig(paths)
+        env_file = write_env_file(paths)
+    except LabError as exc:
+        _fail(exc)
+    typer.echo(
+        f"Lab pronto ({', '.join(deployed)}). Kubeconfig: {paths.kubeconfig} | "
+        f"Contexto kubectl: {KUBE_CONTEXT} ({default_kubeconfig})"
+    )
+    typer.echo(f"Env gerado: {env_file}")
+    typer.echo(f'Para exportar neste shell: source "{env_file}"')
+    typer.echo(f'export KUBECONFIG="{paths.kubeconfig}"')
+
+
+@app.command("down")
+def down(
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Remover cluster mesmo se o label de posse divergir."),
+    ] = False,
+) -> None:
+    """Remover o cluster k3d, registry local e estado .local/k3d + .local/secrets."""
+    paths = LabPaths.from_root()
+    try:
+        delete_cluster(paths, force=force)
+        removed_context = remove_default_kubeconfig(paths)
+        removed_env = remove_env_file(paths)
+    except LabError as exc:
+        _fail(exc)
+    suffix = f" Contexto kubectl '{KUBE_CONTEXT}' removido." if removed_context else ""
+    if removed_env:
+        suffix += " Entrada do lab removida de .env."
+    typer.echo(f"Cluster e segredos locais removidos.{suffix}")
+
+
+@app.command("kubectl-setup")
+def kubectl_setup() -> None:
+    """Adicionar/atualizar o contexto k3d-cnpj-intel no kubeconfig padrão do kubectl."""
+    paths = LabPaths.from_root()
+    try:
+        target = configure_default_kubeconfig(paths)
+    except LabError as exc:
+        _fail(exc)
+    typer.echo(f"Contexto kubectl '{KUBE_CONTEXT}' configurado em {target}")
+
+
+@app.command("kubectl-remove")
+def kubectl_remove() -> None:
+    """Remover cluster/contexto/usuário k3d-cnpj-intel do kubeconfig padrão do kubectl."""
+    try:
+        paths = LabPaths.from_root()
+        removed = remove_default_kubeconfig(paths)
+    except LabError as exc:
+        _fail(exc)
+    if removed:
+        typer.echo(f"Contexto kubectl '{KUBE_CONTEXT}' removido do kubeconfig padrão.")
+    else:
+        typer.echo(f"Contexto kubectl '{KUBE_CONTEXT}' não encontrado no kubeconfig padrão.")
+
+
+@app.command("smoke")
+def smoke(
+    target: Annotated[
+        SmokeTarget,
+        typer.Option("--target", help="Alvo do smoke: warehouse."),
+    ] = "warehouse",
+) -> None:
+    """Executar verificações funcionais ponta a ponta no cluster local."""
+    paths = LabPaths.from_root()
+    try:
+        summaries = run_smoke(paths, target=target)
+    except LabError as exc:
+        _fail(exc)
+    for line in summaries:
+        typer.echo(f"[PASS] {line}")
+
+
+@app.command("tailnet")
+def tailnet(
+    modules: Annotated[
+        str,
+        typer.Option(
+            "--modules",
+            help="Módulos cujas portas serão publicadas (core, all ou lista separada por vírgula).",
+        ),
+    ] = "core,observability",
+    off: Annotated[
+        bool,
+        typer.Option(
+            "--off",
+            help="Remover as exposições HTTPS da tailnet em vez de criá-las.",
+        ),
+    ] = False,
+) -> None:
+    """Publicar Airflow, WhoDB, Grafana e Prometheus na tailnet via `tailscale serve`."""
+    try:
+        ports = ports_for_modules(resolve_modules(modules))
+        dns_name = tailnet_dns_name()
+        if off:
+            disable_serve(ports)
+            typer.echo("Exposições removidas da tailnet:")
+            for label, url in tailnet_urls(ports, dns_name):
+                typer.echo(f"- {label}: {url}")
+            return
+        enable_serve(ports)
+    except LabError as exc:
+        _fail(exc)
+
+    typer.echo(f"=== Tailnet ({dns_name}) ===")
+    for label, url in tailnet_urls(ports, dns_name):
+        typer.echo(f"- {label}: {url}")
+    typer.echo("\nSenhas locais: `uv run cnpj-lab status --show-passwords`")
+
+
+@app.command("status")
+def status(
+    show_passwords: Annotated[
+        bool,
+        typer.Option(
+            "--show-passwords",
+            help="Exibir valores das senhas locais de .local/secrets.",
+        ),
+    ] = False,
+) -> None:
+    """Exibir nós, pods, URLs locais, consumo e arquivos de senha em .local/secrets."""
+    paths = LabPaths.from_root()
+    try:
+        verify_kubeconfig(paths.kubeconfig)
+    except LabError as exc:
+        _fail(exc)
+
+    base = ["kubectl", "--kubeconfig", str(paths.kubeconfig), "--context", KUBE_CONTEXT]
+
+    nodes = run_cmd([*base, "get", "nodes", "-o", "wide"], check=False, timeout=20)
+    typer.echo("=== Nodes ===")
+    typer.echo((nodes.stdout or nodes.stderr or "").strip())
+
+    pods = run_cmd([*base, "get", "pods", "-A", "-o", "wide"], check=False, timeout=20)
+    typer.echo("\n=== Pods ===")
+    typer.echo((pods.stdout or pods.stderr or "").strip())
+
+    top_nodes = run_cmd([*base, "top", "nodes"], check=False, timeout=15)
+    if top_nodes.returncode == 0 and top_nodes.stdout:
+        typer.echo("\n=== Resource Usage (Nodes) ===")
+        typer.echo(top_nodes.stdout.strip())
+
+    top_pods = run_cmd([*base, "top", "pods", "-A"], check=False, timeout=15)
+    if top_pods.returncode == 0 and top_pods.stdout:
+        typer.echo("\n=== Resource Usage (Pods) ===")
+        typer.echo(top_pods.stdout.strip())
+
+    typer.echo("\n=== Local URLs ===")
+    for label, url in LOCAL_URLS:
+        typer.echo(f"- {label}: {url}")
+
+    typer.echo("\n=== Local Secrets ===")
+    if not paths.secrets_dir.is_dir():
+        typer.echo(f"(none generated yet under {paths.secrets_dir})")
+        return
+
+    assert_no_symlinks(paths.local_dir, paths.secrets_dir)
+    for name in SECRET_GENERATORS:
+        secret_file = paths.secrets_dir / name
+        if secret_file.is_file():
+            assert_no_symlinks(secret_file)
+            if show_passwords:
+                value = secret_file.read_text(encoding="utf-8").strip()
+                typer.echo(f"- {name} ({secret_file}): {value}")
+            else:
+                typer.echo(f"- {name}: {secret_file}")
+
+
+if __name__ == "__main__":
+    app()

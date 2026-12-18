@@ -20,6 +20,6 @@ Cada branch `aula-01` .. `aula-06` representa o estado completo e validado do pr
 
 - Python 3.13 + [`uv`](https://docs.astral.sh/uv/)
 - Docker Engine (Linux) ou Docker Desktop integrado ao Ubuntu no WSL2 (projeto clonado no filesystem Linux `ext4`, nunca em `/mnt/c`)
-- `kubectl`, `helm`, `k3d` v5.9+ (nas branches `aula-02` em diante; use `uv run cnpj-lab preflight` para diagnosticar seu ambiente)
+- `kubectl`, `helm`, `k3d` v5.9+ (nas branches `aula-02` em diante; use `uv run cnpj-lab preflight` para diagnosticar seu ambiente; instale as ferramentas Linux com `bash tools/wsl/install-all.sh`)
 
 Consulte as **Issues**, **Milestones**, **Pull Requests** encadeados e o **GitHub Project** deste repositório para acompanhar cada entrega.

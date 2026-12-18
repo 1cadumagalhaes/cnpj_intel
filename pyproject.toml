@@ -12,6 +12,7 @@ dependencies = [
 
 [project.scripts]
 cnpj-intel = "cnpj_intel.cli:app"
+cnpj-lab = "cnpj_intel.lab.cli:app"
 
 [dependency-groups]
 dev = [

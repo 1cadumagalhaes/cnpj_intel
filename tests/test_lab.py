@@ -1,0 +1,597 @@
+"""Isolated unit tests for cnpj_intel.lab.{preflight,cluster,secrets,deploy,smoke}."""
+
+from __future__ import annotations
+
+import json
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from cnpj_intel.lab import cluster as lab_cluster
+from cnpj_intel.lab import deploy as lab_deploy
+from cnpj_intel.lab import smoke as lab_smoke
+from cnpj_intel.lab import tailnet as lab_tailnet
+from cnpj_intel.lab.cluster import render_k3d_config
+from cnpj_intel.lab.config import (
+    KUBE_CLUSTER,
+    KUBE_CONTEXT,
+    KUBE_USER,
+    LabError,
+    LabPaths,
+    repo_identity,
+)
+from cnpj_intel.lab.deploy import VALID_MODULES, deploy_modules, resolve_modules
+from cnpj_intel.lab.preflight import (
+    check_binaries,
+    check_docker_daemon,
+    check_inotify,
+    check_ports,
+    check_repo_filesystem,
+    detect_wsl2,
+)
+from cnpj_intel.lab.secrets import (
+    SECRET_GENERATORS,
+    build_warehouse_secrets,
+    ensure_local_secrets,
+)
+from cnpj_intel.lab.smoke import SMOKE_TARGETS, run_smoke, smoke_warehouse
+from cnpj_intel.lab.tailnet import (
+    disable_serve,
+    enable_serve,
+    ports_for_modules,
+    tailnet_dns_name,
+    tailnet_urls,
+)
+
+
+def _proc(
+    returncode: int = 0, stdout: str = "", stderr: str = ""
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(
+        args=["cmd"], returncode=returncode, stdout=stdout, stderr=stderr
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Linux version 6.8.0-generic (gcc)", False),
+        ("Linux version 5.15.167.4-microsoft-standard-WSL2", True),
+        ("Linux version 6.6.0-WSL2", True),
+    ],
+)
+def test_detect_wsl2(text: str, expected: bool) -> None:
+    assert detect_wsl2(text) is expected
+
+
+def test_check_repo_filesystem(tmp_path: Path) -> None:
+    assert check_repo_filesystem(Path("/mnt/c/work/repo"), is_wsl2=True).status == "fail"
+    assert check_repo_filesystem(Path("/mnt/c/work/repo"), is_wsl2=False).status == "ok"
+    assert check_repo_filesystem(tmp_path, is_wsl2=True).status == "ok"
+    assert check_repo_filesystem(tmp_path, is_wsl2=False).status == "ok"
+
+
+def test_check_binaries_missing_tools_point_to_bootstrap_scripts() -> None:
+    """A missing tool must name the repo bootstrap that installs it."""
+
+    def only_docker(name: str) -> str | None:
+        return "/usr/bin/docker" if name == "docker" else None
+
+    by_name = {item.name: item for item in check_binaries(which_fn=only_docker)}
+
+    for binary in ("k3d", "kubectl", "helm"):
+        assert by_name[f"bin:{binary}"].status == "fail"
+        assert "02-install-k8s-tools.sh" in by_name[f"bin:{binary}"].detail
+    assert "02-install-k8s-tools.sh" not in by_name["bin:docker"].detail
+    assert "02-install-k8s-tools.sh" not in by_name["bin:git"].detail
+    assert "02-install-k8s-tools.sh" in by_name["bin:kubeconform"].detail
+    assert "03-install-python-dbt.sh" in by_name["bin:dbt"].detail
+
+
+def test_check_binaries_wsl_interop_and_optional_tools() -> None:
+    def all_linux_with_fusion(name: str) -> str | None:
+        return f"/usr/local/bin/{name}"
+
+    res_ok = check_binaries(
+        which_fn=all_linux_with_fusion,
+        is_wsl2=True,
+        run_fn=lambda _cmd, **_kw: _proc(0, stdout="dbt 2.0.18\n"),
+    )
+    assert all(item.status == "ok" for item in res_ok)
+
+    res_core = check_binaries(
+        which_fn=all_linux_with_fusion,
+        is_wsl2=True,
+        run_fn=lambda _cmd, **_kw: _proc(0, stdout="Core:\n  - installed: 1.9.0\n"),
+    )
+    core_by_name = {item.name: item for item in res_core}
+    assert core_by_name["bin:dbt"].status == "warn"
+    assert "dbt-fusion was not detected" in core_by_name["bin:dbt"].detail
+
+    def wsl_exe_and_missing_optional(name: str) -> str | None:
+        if name == "kubectl":
+            return "/mnt/c/Program Files/kubectl.exe"
+        if name in {"kubeconform", "dbt"}:
+            return None
+        return f"/usr/bin/{name}"
+
+    res_mixed = check_binaries(which_fn=wsl_exe_and_missing_optional, is_wsl2=True)
+    by_name = {item.name: item for item in res_mixed}
+    assert by_name["bin:kubectl"].status == "fail"
+    assert "Windows executable" in by_name["bin:kubectl"].detail
+    assert by_name["bin:kubeconform"].status == "warn"
+    assert by_name["bin:dbt"].status == "warn"
+    assert by_name["bin:docker"].status == "ok"
+
+
+def test_check_docker_daemon_variants() -> None:
+    unreachable = check_docker_daemon(run_fn=lambda _cmd, **_kw: _proc(1, stderr="cannot connect"))
+    assert len(unreachable) == 1
+    assert unreachable[0].status == "fail"
+
+    low_mem_payload = json.dumps({"MemTotal": 4 * 1024**3, "Architecture": "x86_64"})
+    low_mem = check_docker_daemon(run_fn=lambda _cmd, **_kw: _proc(0, stdout=low_mem_payload))
+    by_name = {item.name: item for item in low_mem}
+    assert by_name["docker_daemon"].status == "ok"
+    assert by_name["docker_memory"].status == "warn"
+    assert ".wslconfig" in by_name["docker_memory"].detail
+    assert by_name["docker_arch"].status == "ok"
+    assert "amd64" in by_name["docker_arch"].detail
+
+    ok_payload = json.dumps({"MemTotal": 8 * 1024**3, "Architecture": "aarch64"})
+    ok_res = check_docker_daemon(run_fn=lambda _cmd, **_kw: _proc(0, stdout=ok_payload))
+    by_name_ok = {item.name: item for item in ok_res}
+    assert by_name_ok["docker_memory"].status == "ok"
+    assert "arm64" in by_name_ok["docker_arch"].detail
+
+
+def test_check_inotify() -> None:
+    low = check_inotify(read_text_fn=lambda p: "128\n" if "instances" in p.name else "8192\n")
+    assert low.status == "warn"
+
+    high = check_inotify(read_text_fn=lambda p: "512\n" if "instances" in p.name else "524288\n")
+    assert high.status == "ok"
+
+    def raise_oserror(_path: Path) -> str:
+        raise OSError("unreadable")
+
+    skipped = check_inotify(read_text_fn=raise_oserror)
+    assert skipped.status == "ok"
+
+
+def test_check_ports() -> None:
+    down = check_ports(
+        (18080, 18081),
+        cluster_running_fn=lambda: False,
+        bind_fn=lambda port: port != 18080,
+    )
+    assert down[0].status == "fail"
+    assert down[1].status == "ok"
+
+    up = check_ports(
+        (18080, 18081),
+        cluster_running_fn=lambda: True,
+        bind_fn=lambda port: port != 18080,
+    )
+    assert up[0].status == "ok"
+    assert "running" in up[0].detail
+    assert up[1].status == "ok"
+
+
+def test_repo_identity_and_render_k3d_config(tmp_path: Path) -> None:
+    rid = repo_identity(tmp_path)
+    assert len(rid) == 16
+    assert int(rid, 16) >= 0
+    assert repo_identity(tmp_path) == rid
+
+    dags_dir = tmp_path / "dags"
+    git_dir = tmp_path / "git-origin"
+    dags_dir.mkdir()
+    git_dir.mkdir()
+    template = Path(__file__).resolve().parents[1] / "infra" / "k3d" / "cluster.yaml"
+    output = tmp_path / "out" / "cluster.yaml"
+
+    rendered_path = render_k3d_config(template, output, tmp_path, dags_dir, git_dir, rid)
+    text = rendered_path.read_text(encoding="utf-8")
+    assert "__DAGS_PATH__" not in text
+    assert "__GIT_ORIGIN_PATH__" not in text
+    assert "__REPO_ID__" not in text
+    assert str(dags_dir.resolve()) in text
+    assert str(git_dir.resolve()) in text
+    assert f"cnpj-intel.lab/repo={rid}" in text
+
+    bad_dags = tmp_path / "bad:dir"
+    bad_dags.mkdir()
+    with pytest.raises(LabError, match="Unsupported character"):
+        render_k3d_config(template, output, tmp_path, bad_dags, git_dir, rid)
+
+    bad_template = tmp_path / "bad-cluster.yaml"
+    bad_template.write_text("kind: Simple\n", encoding="utf-8")
+    with pytest.raises(LabError, match="Expected placeholder"):
+        render_k3d_config(bad_template, output, tmp_path, dags_dir, git_dir, rid)
+
+
+def test_normalize_merge_and_remove_default_kubeconfig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = yaml.safe_dump(
+        {
+            "apiVersion": "v1",
+            "kind": "Config",
+            "clusters": [
+                {
+                    "name": "weird-cluster",
+                    "cluster": {"server": "https://0.0.0.0:12345"},
+                }
+            ],
+            "contexts": [
+                {
+                    "name": "weird-context",
+                    "context": {"cluster": "weird-cluster", "user": "weird-user"},
+                }
+            ],
+            "users": [
+                {
+                    "name": "weird-user",
+                    "user": {"client-certificate-data": "cert", "client-key-data": "key"},
+                }
+            ],
+            "current-context": "weird-context",
+        }
+    )
+    normalized = yaml.safe_load(lab_cluster._normalize_kubeconfig(raw))
+    assert normalized["current-context"] == KUBE_CONTEXT
+    assert [c["name"] for c in normalized["clusters"]] == ["k3d-cnpj-intel"]
+    assert [c["name"] for c in normalized["contexts"]] == [KUBE_CONTEXT]
+    assert [u["name"] for u in normalized["users"]] == ["admin@k3d-cnpj-intel"]
+    assert normalized["contexts"][0]["context"] == {
+        "cluster": "k3d-cnpj-intel",
+        "user": "admin@k3d-cnpj-intel",
+    }
+
+    paths = LabPaths.from_root(tmp_path)
+    paths.kubeconfig.parent.mkdir(parents=True)
+    paths.kubeconfig.write_text(yaml.safe_dump(normalized), encoding="utf-8")
+    monkeypatch.setattr(lab_cluster, "verify_kubeconfig", lambda _kc: None)
+
+    target = tmp_path / "kube" / "config"
+    target.parent.mkdir()
+    target.write_text(
+        yaml.safe_dump(
+            {
+                "apiVersion": "v1",
+                "kind": "Config",
+                "clusters": [{"name": "other", "cluster": {"server": "https://other:6443"}}],
+                "contexts": [
+                    {"name": "other", "context": {"cluster": "other", "user": "other-user"}}
+                ],
+                "users": [{"name": "other-user", "user": {"token": "abc"}}],
+                "current-context": "other",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    written = lab_cluster.configure_default_kubeconfig(paths, target=target)
+    assert written == target
+    merged = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert merged["current-context"] == KUBE_CONTEXT
+    assert [c["name"] for c in merged["clusters"]] == ["other", "k3d-cnpj-intel"]
+    assert [c["name"] for c in merged["contexts"]] == ["other", KUBE_CONTEXT]
+    assert [u["name"] for u in merged["users"]] == ["other-user", "admin@k3d-cnpj-intel"]
+    assert target.stat().st_mode & 0o777 == 0o600
+
+    lab_cluster.configure_default_kubeconfig(paths, target=target)
+    merged_again = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert len(merged_again["clusters"]) == 2
+    assert len(merged_again["contexts"]) == 2
+    assert len(merged_again["users"]) == 2
+
+    assert lab_cluster.remove_default_kubeconfig(paths, target=target) is True
+    cleaned = yaml.safe_load(target.read_text(encoding="utf-8"))
+    # The lab stole 'other' on configure; removing the lab entries gives it back.
+    assert cleaned["current-context"] == "other"
+    assert [c["name"] for c in cleaned["clusters"]] == ["other"]
+    assert [c["name"] for c in cleaned["contexts"]] == ["other"]
+    assert [u["name"] for u in cleaned["users"]] == ["other-user"]
+    assert not paths.previous_context.exists()
+    assert lab_cluster.remove_default_kubeconfig(paths, target=target) is False
+
+
+def test_remove_default_kubeconfig_restores_saved_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`down` must hand kubectl back its previous context, not leave it blank."""
+    paths = LabPaths.from_root(tmp_path)
+    monkeypatch.setattr(lab_cluster, "verify_kubeconfig", lambda _kc: None)
+    paths.kubeconfig.parent.mkdir(parents=True)
+    paths.kubeconfig.write_text(
+        yaml.safe_dump(
+            {
+                "apiVersion": "v1",
+                "kind": "Config",
+                "clusters": [{"name": KUBE_CLUSTER, "cluster": {"server": "https://k3d:6443"}}],
+                "contexts": [
+                    {
+                        "name": KUBE_CONTEXT,
+                        "context": {"cluster": KUBE_CLUSTER, "user": KUBE_USER},
+                    }
+                ],
+                "users": [{"name": KUBE_USER, "user": {"token": "lab"}}],
+                "current-context": KUBE_CONTEXT,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def write_target(current: str) -> Path:
+        target = tmp_path / f"kube-{current}" / "config"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            yaml.safe_dump(
+                {
+                    "apiVersion": "v1",
+                    "kind": "Config",
+                    "clusters": [{"name": "gke", "cluster": {"server": "https://gke:6443"}}],
+                    "contexts": [
+                        {"name": "gke", "context": {"cluster": "gke", "user": "gke-user"}}
+                    ],
+                    "users": [{"name": "gke-user", "user": {"token": "abc"}}],
+                    "current-context": current,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return target
+
+    # First `up` saves the user's real context; a second `up` must not overwrite it.
+    target = write_target("gke")
+    lab_cluster.configure_default_kubeconfig(paths, target=target)
+    assert paths.previous_context.read_text(encoding="utf-8").strip() == "gke"
+    assert paths.previous_context.stat().st_mode & 0o777 == 0o600
+    lab_cluster.configure_default_kubeconfig(paths, target=target)
+    assert paths.previous_context.read_text(encoding="utf-8").strip() == "gke"
+
+    # `down` restores 'gke' instead of leaving an empty current-context.
+    assert lab_cluster.remove_default_kubeconfig(paths, target=target) is True
+    restored = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert restored["current-context"] == "gke"
+    assert [c["name"] for c in restored["contexts"]] == ["gke"]
+    assert not paths.previous_context.exists()
+
+    # Saved context deleted by hand: fall back to an empty current-context.
+    stale = write_target("gke")
+    lab_cluster.configure_default_kubeconfig(paths, target=stale)
+    assert paths.previous_context.exists()
+    config = yaml.safe_load(stale.read_text(encoding="utf-8"))
+    config["contexts"] = [item for item in config["contexts"] if item["name"] != "gke"]
+    stale.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert lab_cluster.remove_default_kubeconfig(paths, target=stale) is True
+    assert yaml.safe_load(stale.read_text(encoding="utf-8"))["current-context"] == ""
+
+
+def test_write_and_remove_env_file_preserves_other_entries(tmp_path: Path) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    env_path = paths.env_file
+    env_path.write_text("FOO=bar\n", encoding="utf-8")
+
+    written = lab_cluster.write_env_file(paths)
+    assert written == env_path
+    text = env_path.read_text(encoding="utf-8")
+    assert "FOO=bar" in text
+    assert text.count(lab_cluster.ENV_BLOCK_BEGIN) == 1
+    assert text.count(lab_cluster.ENV_BLOCK_END) == 1
+    assert f'export KUBECONFIG="{paths.kubeconfig}"' in text
+    assert env_path.stat().st_mode & 0o777 == 0o600
+
+    lab_cluster.write_env_file(paths)
+    assert env_path.read_text(encoding="utf-8") == text
+
+    assert lab_cluster.remove_env_file(paths) is True
+    assert env_path.read_text(encoding="utf-8") == "FOO=bar\n"
+    assert lab_cluster.remove_env_file(paths) is False
+
+    env_path.unlink()
+    lab_cluster.write_env_file(paths)
+    assert env_path.is_file()
+    assert lab_cluster.remove_env_file(paths) is True
+    assert not env_path.exists()
+
+
+def test_secrets_generation_and_payload_builders(tmp_path: Path) -> None:
+    secrets_dir = tmp_path / "secrets"
+    first = ensure_local_secrets(secrets_dir)
+    assert set(first.keys()) == set(SECRET_GENERATORS.keys())
+
+    for filename, value in first.items():
+        path = secrets_dir / filename
+        assert path.is_file()
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        raw = path.read_text(encoding="utf-8")
+        assert not raw.endswith("\n")
+        assert raw == value
+
+    assert len(first["whodb-encryption-key"]) == 64
+    int(first["whodb-encryption-key"], 16)
+
+    second = ensure_local_secrets(secrets_dir)
+    assert second == first
+
+    warehouse_secrets = build_warehouse_secrets(first)
+    assert set(warehouse_secrets.keys()) == {"postgres-bootstrap", "whodb-profiles"}
+    profiles = json.loads(warehouse_secrets["whodb-profiles"]["postgres"])
+    assert [p["alias"] for p in profiles] == ["warehouse", "airflow", "keda_queue"]
+    assert warehouse_secrets["whodb-profiles"]["encryption-key"] == first["whodb-encryption-key"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("core", ["warehouse"]),
+        ("warehouse", ["warehouse"]),
+        ("fundamentals", ["fundamentals"]),
+        ("fundamentals,warehouse", ["warehouse", "fundamentals"]),
+        (["fundamentals", "core"], ["warehouse", "fundamentals"]),
+        ("", ["warehouse"]),
+    ],
+)
+def test_resolve_modules_valid(raw: str | list[str], expected: list[str]) -> None:
+    assert VALID_MODULES == ("warehouse", "fundamentals")
+    assert resolve_modules(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_module", ["airflow", "keda", "observability", "argo", "all", "unknown"]
+)
+def test_resolve_modules_rejects_unknown_or_future(bad_module: str) -> None:
+    with pytest.raises(LabError, match="Unknown module"):
+        resolve_modules(f"warehouse,{bad_module}")
+
+
+def test_deploy_modules_dispatches_warehouse_and_fundamentals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    called: list[tuple[str, set[str]]] = []
+
+    monkeypatch.setattr(lab_deploy, "verify_kubeconfig", lambda _kc: None)
+    monkeypatch.setattr(
+        lab_deploy,
+        "deploy_warehouse",
+        lambda _paths, secrets: called.append(("warehouse", set(secrets.keys()))),
+    )
+    monkeypatch.setattr(
+        lab_deploy,
+        "deploy_fundamentals",
+        lambda _paths, secrets: called.append(("fundamentals", set(secrets.keys()))),
+    )
+
+    deployed = deploy_modules(paths, "fundamentals,core")
+    assert deployed == ["warehouse", "fundamentals"]
+    assert [name for name, _ in called] == ["warehouse", "fundamentals"]
+    assert all("fundamentals-token" in keys for _, keys in called)
+
+
+def test_smoke_warehouse_checks_roles_dbs_and_whodb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    assert SMOKE_TARGETS == ("warehouse",)
+    monkeypatch.setattr(lab_smoke, "verify_kubeconfig", lambda _kc: None)
+
+    def fake_psql(_paths: LabPaths, _user: str, _db: str, query: str, **_kw: object) -> str:
+        if "pg_roles" in query:
+            return "airflow\nkeda\nwarehouse"
+        if "pg_database" in query:
+            return "airflow\nkeda_queue\nwarehouse"
+        raise AssertionError(f"Unexpected query: {query}")
+
+    class _FakeResp:
+        status_code = 200
+
+    monkeypatch.setattr(lab_smoke, "_psql", fake_psql)
+    monkeypatch.setattr(lab_smoke.httpx, "get", lambda *_a, **_kw: _FakeResp())
+
+    summaries = run_smoke(paths, target="warehouse")
+    assert summaries == ["warehouse: Postgres roles/databases OK; WhoDB HTTP 200"]
+
+    monkeypatch.setattr(lab_smoke, "_psql", lambda *_a, **_kw: "warehouse")
+    with pytest.raises(LabError, match="Expected Postgres roles"):
+        smoke_warehouse(paths)
+
+
+# --- tailnet (tailscale serve) -------------------------------------------------
+
+
+def test_ports_for_modules_follows_requested_order() -> None:
+    assert ports_for_modules(["airflow", "warehouse"]) == [18080, 18081]
+    assert ports_for_modules(["warehouse", "observability"]) == [18081, 13000, 19090]
+
+
+def test_ports_for_modules_rejects_modules_without_ports() -> None:
+    with pytest.raises(LabError, match="Nenhum módulo selecionado"):
+        ports_for_modules(["keda", "argo"])
+
+
+def test_tailnet_dns_name_strips_trailing_dot(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = json.dumps(
+        {"BackendState": "Running", "Self": {"DNSName": "desktop-1.tail2f4647.ts.net."}}
+    )
+    monkeypatch.setattr(lab_tailnet, "run_cmd", lambda *_a, **_k: _proc(stdout=payload))
+
+    assert tailnet_dns_name() == "desktop-1.tail2f4647.ts.net"
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        ({"BackendState": "NeedsLogin", "Self": {"DNSName": "host.ts.net."}}, "não está conectado"),
+        ({"BackendState": "Running", "Self": {}}, "sem DNSName"),
+        ({"BackendState": "Running"}, "sem DNSName"),
+    ],
+)
+def test_tailnet_dns_name_rejects_unusable_status(
+    payload: dict[str, object], match: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lab_tailnet, "run_cmd", lambda *_a, **_k: _proc(stdout=json.dumps(payload)))
+
+    with pytest.raises(LabError, match=match):
+        tailnet_dns_name()
+
+
+def test_enable_serve_publishes_each_port_over_https(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[list[str]] = []
+
+    def fake_run_cmd(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured.append(list(cmd))
+        return _proc(0)
+
+    monkeypatch.setattr(lab_tailnet, "run_cmd", fake_run_cmd)
+
+    enable_serve([18080, 18081])
+
+    assert captured == [
+        [
+            "tailscale",
+            "serve",
+            "--bg",
+            "--yes",
+            "--https=18080",
+            "http://127.0.0.1:18080",
+        ],
+        [
+            "tailscale",
+            "serve",
+            "--bg",
+            "--yes",
+            "--https=18081",
+            "http://127.0.0.1:18081",
+        ],
+    ]
+
+
+def test_disable_serve_turns_off_each_port_without_failing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[tuple[list[str], bool]] = []
+
+    def fake_run_cmd(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured.append((list(cmd), bool(kwargs.get("check", True))))
+        return _proc(1, stderr="not served")
+
+    monkeypatch.setattr(lab_tailnet, "run_cmd", fake_run_cmd)
+
+    disable_serve([13000])
+
+    assert captured == [(["tailscale", "serve", "--https=13000", "off"], False)]
+
+
+def test_tailnet_urls_labels_known_ports() -> None:
+    assert tailnet_urls([18080, 13000, 9999], "host.ts.net") == [
+        ("Airflow UI / API", "https://host.ts.net:18080"),
+        ("Grafana", "https://host.ts.net:13000"),
+        ("porta 9999", "https://host.ts.net:9999"),
+    ]

@@ -31,3 +31,23 @@ jobs:
 
       - name: Run quality gate
         run: make check
+
+  k8s-manifests:
+    name: Kubernetes manifests (kubeconform)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kubeconform
+        run: |
+          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
+            | tar -xz -C /usr/local/bin kubeconform
+          kubeconform -v
+
+      - name: Validate raw Kubernetes manifests
+        run: |
+          kubeconform -strict -summary \
+            infra/warehouse/namespace.yaml \
+            infra/warehouse/postgres.yaml \
+            infra/warehouse/whodb.yaml \
+            infra/fundamentals/namespace.yaml
