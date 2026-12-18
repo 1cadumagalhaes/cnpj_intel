@@ -10,22 +10,26 @@ from pathlib import Path
 
 import pytest
 import yaml
+from typer.testing import CliRunner
 
+from cnpj_intel.lab import cli as lab_cli
 from cnpj_intel.lab import cluster as lab_cluster
 from cnpj_intel.lab import deploy as lab_deploy
 from cnpj_intel.lab import smoke as lab_smoke
 from cnpj_intel.lab import tailnet as lab_tailnet
-from cnpj_intel.lab.cluster import render_k3d_config
+from cnpj_intel.lab.cluster import build_and_push_image, render_k3d_config
 from cnpj_intel.lab.config import (
     KUBE_CLUSTER,
     KUBE_CONTEXT,
     KUBE_USER,
+    LOCAL_URLS,
     LabError,
     LabPaths,
     repo_identity,
 )
 from cnpj_intel.lab.deploy import VALID_MODULES, deploy_airflow, resolve_modules
 from cnpj_intel.lab.preflight import (
+    DEFAULT_PORTS,
     check_binaries,
     check_docker_daemon,
     check_inotify,
@@ -44,6 +48,7 @@ from cnpj_intel.lab.smoke import (
     run_native_backfill,
     run_smoke,
     smoke_airflow,
+    smoke_argo,
     smoke_backfill,
     smoke_observability,
     smoke_pipeline,
@@ -507,7 +512,14 @@ def test_deploy_airflow_overrides_all_image_tags(
 
 def test_smoke_targets_orders_backfill_after_pipeline() -> None:
     assert SMOKE_TARGETS.index("backfill") == SMOKE_TARGETS.index("pipeline") + 1
-    assert SMOKE_TARGETS == ("warehouse", "airflow", "pipeline", "backfill", "observability")
+    assert SMOKE_TARGETS == (
+        "warehouse",
+        "airflow",
+        "pipeline",
+        "backfill",
+        "observability",
+        "argo",
+    )
 
 
 def test_smoke_warehouse_and_airflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1039,7 +1051,7 @@ def test_ports_for_modules_follows_requested_order() -> None:
 
 def test_ports_for_modules_rejects_modules_without_ports() -> None:
     with pytest.raises(LabError, match="Nenhum módulo selecionado"):
-        ports_for_modules(["keda", "argo"])
+        ports_for_modules(["fundamentals"])
 
 
 def test_tailnet_dns_name_strips_trailing_dot(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1121,3 +1133,183 @@ def test_tailnet_urls_labels_known_ports() -> None:
         ("Grafana", "https://host.ts.net:13000"),
         ("porta 9999", "https://host.ts.net:9999"),
     ]
+
+
+def test_ports_for_modules_includes_argo_ui_18443() -> None:
+    assert ports_for_modules(["airflow", "argo"]) == [18080, 18443]
+    assert tailnet_urls([18443], "host.ts.net") == [("Argo CD UI", "https://host.ts.net:18443")]
+
+
+def test_local_urls_and_default_ports_include_argocd_ui() -> None:
+    assert ("Argo CD UI", "http://127.0.0.1:18443") in LOCAL_URLS
+    assert DEFAULT_PORTS == (18080, 18081, 13000, 19090, 18443, 5111)
+
+
+def test_build_and_push_image_tags_latest_and_pushes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cmds: list[list[str]] = []
+
+    def fake_run_cmd(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        cmds.append(list(cmd))
+        if "rev-parse" in cmd:
+            return _proc(0, stdout="abc1234\n")
+        if "status" in cmd:
+            return _proc(0, stdout="")
+        return _proc(0)
+
+    monkeypatch.setattr(lab_cluster, "run_cmd", fake_run_cmd)
+
+    tag = build_and_push_image(tmp_path)
+
+    assert tag == "abc1234"
+    build = next(cmd for cmd in cmds if cmd[:2] == ["docker", "build"])
+    assert "k3d-cnpj-registry.localhost:5111/cnpj-intel-airflow:abc1234" in build
+    assert "localhost:5111/cnpj-intel-airflow:abc1234" in build
+    assert "k3d-cnpj-registry.localhost:5111/cnpj-intel-airflow:latest" in build
+    assert "localhost:5111/cnpj-intel-airflow:latest" in build
+    pushes = [cmd[2] for cmd in cmds if cmd[:2] == ["docker", "push"]]
+    assert pushes == [
+        "localhost:5111/cnpj-intel-airflow:abc1234",
+        "localhost:5111/cnpj-intel-airflow:latest",
+    ]
+
+
+def test_deploy_argo_ensures_secrets_ui_and_root_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    secrets = ensure_local_secrets(tmp_path / "secrets")
+    namespaces: list[str] = []
+    applied_secrets: list[tuple[str, str]] = []
+    kubectl_args: list[list[str]] = []
+    rollouts: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(
+        lab_deploy,
+        "_fetch_argocd_manifest",
+        lambda _paths: tmp_path / "argocd-install.yaml",
+    )
+    monkeypatch.setattr(
+        lab_deploy,
+        "_ensure_namespace",
+        lambda _paths, namespace: namespaces.append(namespace),
+    )
+    monkeypatch.setattr(
+        lab_deploy,
+        "apply_k8s_secret",
+        lambda _kc, _ctx, namespace, name, _data: applied_secrets.append((namespace, name)),
+    )
+    monkeypatch.setattr(
+        lab_deploy,
+        "_kubectl",
+        lambda _paths, args, **_kwargs: kubectl_args.append(list(args)) or _proc(0),
+    )
+    monkeypatch.setattr(
+        lab_deploy,
+        "_rollout_status",
+        lambda _paths, namespace, resource, **_kwargs: rollouts.append((namespace, resource)),
+    )
+
+    lab_deploy.deploy_argo(paths, secrets)
+
+    assert namespaces == ["data", "airflow", "monitoring", "argocd"]
+    assert ("data", "postgres-bootstrap") in applied_secrets
+    assert ("data", "whodb-profiles") in applied_secrets
+    assert ("airflow", "airflow-metadata") in applied_secrets
+    assert ("airflow", "airflow-warehouse-conn") in applied_secrets
+    assert ("monitoring", "grafana-admin-auth") in applied_secrets
+
+    applied = [
+        args[args.index("-f") + 1] for args in kubectl_args if "apply" in args and "-f" in args
+    ]
+    assert [Path(item).name for item in applied] == [
+        "argocd-install.yaml",
+        "argocd-ui.yaml",
+        "root-app.yaml",
+    ]
+    assert not any("demo/namespace.yaml" in item for item in applied)
+    assert ["-n", "argocd", "rollout", "restart", "deployment/argocd-server"] in kubectl_args
+    assert any("wait" in args and "--for=condition=Available" in args for args in kubectl_args)
+    assert rollouts == [
+        ("argocd", "deployment/argocd-server"),
+        ("argocd", "statefulset/argocd-application-controller"),
+    ]
+
+
+def test_smoke_argo_checks_health_version_and_applications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    urls: list[str] = []
+
+    def fake_get(url: str, **_kwargs: object) -> _FakeResponse:
+        urls.append(url)
+        if url.endswith("/healthz?full=true"):
+            return _FakeResponse({}, status_code=200)
+        if url.endswith("/api/version"):
+            return _FakeResponse({"Version": "v3.6.4"})
+        raise AssertionError(f"unexpected Argo CD URL: {url}")
+
+    monkeypatch.setattr(lab_smoke.httpx, "get", fake_get)
+
+    applications = {
+        "items": [
+            {"metadata": {"name": name}}
+            for name in (
+                "cnpj-platform",
+                "cnpj-warehouse",
+                "cnpj-airflow",
+                "cnpj-monitoring",
+                "cnpj-grafana",
+                "cnpj-argo-demo",
+            )
+        ]
+    }
+    monkeypatch.setattr(
+        lab_smoke,
+        "_kubectl",
+        lambda _paths, _args, **_kwargs: _proc(0, stdout=json.dumps(applications)),
+    )
+
+    summary = smoke_argo(paths)
+    assert "http://127.0.0.1:18443/healthz?full=true" in urls
+    assert "http://127.0.0.1:18443/api/version" in urls
+    assert "v3.6.4" in summary
+    assert "6 Applications" in summary
+
+    applications["items"] = applications["items"][:-1]
+    with pytest.raises(LabError, match="cnpj-argo-demo"):
+        smoke_argo(paths)
+
+
+def test_cnpj_lab_status_show_passwords_reads_argocd_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = LabPaths.from_root(tmp_path)
+    monkeypatch.setattr(lab_cli.LabPaths, "from_root", lambda _root=None: paths)
+    monkeypatch.setattr(lab_cli, "verify_kubeconfig", lambda _kc: None)
+    encoded = base64.b64encode(b"argo-admin-pw").decode("ascii")
+    calls: list[list[str]] = []
+
+    def fake_run_cmd(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        if "argocd-initial-admin-secret" in cmd:
+            return _proc(0, stdout=encoded)
+        if "top" in cmd:
+            return _proc(1, stderr="metrics unavailable")
+        return _proc(0, stdout="ok")
+
+    monkeypatch.setattr(lab_cli, "run_cmd", fake_run_cmd)
+
+    runner = CliRunner()
+    shown = runner.invoke(lab_cli.app, ["status", "--show-passwords"])
+    assert shown.exit_code == 0
+    assert "argo-admin-pw" in shown.stdout
+    assert any("argocd-initial-admin-secret" in " ".join(cmd) for cmd in calls)
+    assert "Argo CD UI: http://127.0.0.1:18443" in shown.stdout
+
+    hidden = runner.invoke(lab_cli.app, ["status"])
+    assert hidden.exit_code == 0
+    assert "argo-admin-pw" not in hidden.stdout
+    assert "Argo CD UI: http://127.0.0.1:18443" in hidden.stdout

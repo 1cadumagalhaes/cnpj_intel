@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from typing import Annotated, Literal
 
 import typer
@@ -286,9 +287,9 @@ def tailnet(
         str,
         typer.Option(
             "--modules",
-            help="Módulos cujas portas serão publicadas (core, all ou lista separada por vírgula).",
+            help="Módulos cujas portas serão publicadas (core ou lista separada por vírgula).",
         ),
-    ] = "core,observability",
+    ] = "core,observability,argo",
     off: Annotated[
         bool,
         typer.Option(
@@ -315,6 +316,33 @@ def tailnet(
     for label, url in tailnet_urls(ports, dns_name):
         typer.echo(f"- {label}: {url}")
     typer.echo("\nSenhas locais: `uv run cnpj-lab status --show-passwords`")
+
+
+def _argocd_admin_password(base: list[str]) -> str | None:
+    """Read and decode the initial Argo CD admin password from the cluster secret."""
+    proc = run_cmd(
+        [
+            *base,
+            "-n",
+            "argocd",
+            "get",
+            "secret",
+            "argocd-initial-admin-secret",
+            "-o",
+            "jsonpath={.data.password}",
+        ],
+        check=False,
+        timeout=20,
+    )
+    if proc.returncode != 0:
+        return None
+    encoded = (proc.stdout or "").strip()
+    if not encoded:
+        return None
+    try:
+        return base64.b64decode(encoded).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
 
 
 @app.command("status")
@@ -361,18 +389,29 @@ def status(
     typer.echo("\n=== Local Secrets ===")
     if not paths.secrets_dir.is_dir():
         typer.echo(f"(none generated yet under {paths.secrets_dir})")
-        return
+    else:
+        assert_no_symlinks(paths.local_dir, paths.secrets_dir)
+        for name in SECRET_GENERATORS:
+            secret_file = paths.secrets_dir / name
+            if secret_file.is_file():
+                assert_no_symlinks(secret_file)
+                if show_passwords:
+                    value = secret_file.read_text(encoding="utf-8").strip()
+                    typer.echo(f"- {name} ({secret_file}): {value}")
+                else:
+                    typer.echo(f"- {name}: {secret_file}")
 
-    assert_no_symlinks(paths.local_dir, paths.secrets_dir)
-    for name in SECRET_GENERATORS:
-        secret_file = paths.secrets_dir / name
-        if secret_file.is_file():
-            assert_no_symlinks(secret_file)
-            if show_passwords:
-                value = secret_file.read_text(encoding="utf-8").strip()
-                typer.echo(f"- {name} ({secret_file}): {value}")
-            else:
-                typer.echo(f"- {name}: {secret_file}")
+    typer.echo("\n=== Argo CD ===")
+    typer.echo("- Argo CD UI: http://127.0.0.1:18443 (usuário admin)")
+    argocd_password = _argocd_admin_password(base)
+    if argocd_password is None:
+        typer.echo("- argocd-initial-admin-secret: indisponível")
+    elif show_passwords:
+        typer.echo(f"- argocd-initial-admin-secret: {argocd_password}")
+    else:
+        typer.echo(
+            "- argocd-initial-admin-secret: (oculta; use `cnpj-lab status --show-passwords`)"
+        )
 
 
 if __name__ == "__main__":

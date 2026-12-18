@@ -1,0 +1,26 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cnpj-argo-demo
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+spec:
+  project: cnpj-intel
+  source:
+    repoURL: https://github.com/1cadumagalhaes/cnpj_intel.git
+    targetRevision: aula-05
+    path: infra/argo/demo
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argo-demo
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true

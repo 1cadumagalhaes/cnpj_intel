@@ -1,0 +1,33 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cnpj-grafana
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+  labels:
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+spec:
+  project: cnpj-intel
+  sources:
+    - repoURL: https://grafana.github.io/helm-charts
+      chart: grafana
+      targetRevision: 8.11.3
+      helm:
+        releaseName: grafana
+        valueFiles:
+          - $values/infra/observability/grafana-values.yaml
+    - repoURL: https://github.com/1cadumagalhaes/cnpj_intel.git
+      targetRevision: aula-05
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true

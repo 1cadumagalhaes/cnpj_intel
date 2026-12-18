@@ -306,10 +306,30 @@ def _fetch_argocd_manifest(paths: LabPaths) -> Path:
     return manifest_path
 
 
-def deploy_argo(paths: LabPaths) -> None:
-    """Install Argo CD v3.6.4 in `argocd` and apply the demo namespace manifest."""
+def _ensure_platform_secrets(paths: LabPaths, secrets: Mapping[str, str]) -> None:
+    """Ensure platform namespaces and the declarative Secrets owned by the GitOps apps."""
+    for namespace in ("data", "airflow", "monitoring"):
+        _ensure_namespace(paths, namespace)
+    for name, data in build_warehouse_secrets(secrets).items():
+        apply_k8s_secret(paths.kubeconfig, KUBE_CONTEXT, "data", name, data)
+    for name, data in build_airflow_secrets(secrets).items():
+        apply_k8s_secret(paths.kubeconfig, KUBE_CONTEXT, "airflow", name, data)
+    apply_k8s_secret(
+        paths.kubeconfig,
+        KUBE_CONTEXT,
+        "monitoring",
+        "grafana-admin-auth",
+        {"admin-user": "admin", "admin-password": secrets["grafana-admin-password"]},
+    )
+
+
+def deploy_argo(paths: LabPaths, secrets: Mapping[str, str] | None = None) -> None:
+    """Install Argo CD v3.6.4, expose the UI on 18443, and apply the App-of-Apps root."""
     assert_safe_local_tree(paths, paths.argo_cache)
     paths.argo_cache.mkdir(parents=True, exist_ok=True)
+
+    if secrets is not None:
+        _ensure_platform_secrets(paths, secrets)
 
     argocd_manifest = _fetch_argocd_manifest(paths)
     _ensure_namespace(paths, "argocd")
@@ -318,6 +338,8 @@ def deploy_argo(paths: LabPaths) -> None:
         ["apply", "--server-side", "--force-conflicts", "-n", "argocd", "-f", str(argocd_manifest)],
         timeout=180,
     )
+    _kubectl(paths, ["apply", "-f", str(paths.root / "infra/argo/argocd-ui.yaml")])
+    _kubectl(paths, ["-n", "argocd", "rollout", "restart", "deployment/argocd-server"])
     _kubectl(
         paths,
         [
@@ -331,8 +353,9 @@ def deploy_argo(paths: LabPaths) -> None:
         ],
         timeout=310,
     )
+    _rollout_status(paths, "argocd", "deployment/argocd-server")
     _rollout_status(paths, "argocd", "statefulset/argocd-application-controller")
-    _kubectl(paths, ["apply", "-f", str(paths.root / "infra/argo/demo/namespace.yaml")])
+    _kubectl(paths, ["apply", "-f", str(paths.root / "infra/argo/root-app.yaml")])
 
 
 def resolve_modules(raw_modules: str | Sequence[str]) -> list[str]:
@@ -422,5 +445,5 @@ def deploy_modules(
         elif module == "observability":
             deploy_observability(paths, secrets)
         elif module == "argo":
-            deploy_argo(paths)
+            deploy_argo(paths, secrets)
     return ordered

@@ -1,0 +1,24 @@
+# App-of-Apps root: syncs infra/argo/apps (AppProject + child Applications).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cnpj-platform
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: cnpj-intel
+    app.kubernetes.io/owner: cnpj-intel
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/1cadumagalhaes/cnpj_intel.git
+    targetRevision: aula-05
+    path: infra/argo/apps
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true

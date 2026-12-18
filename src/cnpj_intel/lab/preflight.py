@@ -18,7 +18,7 @@ CheckStatus = Literal["ok", "warn", "fail"]
 
 REQUIRED_BINARIES: tuple[str, ...] = ("docker", "k3d", "kubectl", "helm", "git")
 WSL_WINDOWS_SENSITIVE: frozenset[str] = frozenset({"docker", "kubectl", "helm", "k3d"})
-DEFAULT_PORTS: tuple[int, ...] = (18080, 18081, 13000, 19090, 5111)
+DEFAULT_PORTS: tuple[int, ...] = (18080, 18081, 13000, 19090, 18443, 5111)
 K8S_TOOLS_INSTALL_HINT = (
     "bash tools/wsl/02-install-k8s-tools.sh (kubectl, k3d, helm, kubeconform -> ~/.local/bin)"
 )

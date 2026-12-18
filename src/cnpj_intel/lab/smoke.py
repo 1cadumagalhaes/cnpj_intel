@@ -1,4 +1,4 @@
-"""Deterministic smoke tests for warehouse, Airflow, pipeline, backfill, observability."""
+"""Deterministic smoke tests for warehouse, Airflow, pipeline, backfill, observability, argo."""
 
 from __future__ import annotations
 
@@ -20,13 +20,22 @@ from cnpj_intel.lab.config import (
     run_cmd,
 )
 
-SmokeTarget = Literal["warehouse", "airflow", "pipeline", "backfill", "observability"]
+SmokeTarget = Literal["warehouse", "airflow", "pipeline", "backfill", "observability", "argo"]
 SMOKE_TARGETS: tuple[str, ...] = (
     "warehouse",
     "airflow",
     "pipeline",
     "backfill",
     "observability",
+    "argo",
+)
+ARGO_APPLICATIONS: tuple[str, ...] = (
+    "cnpj-platform",
+    "cnpj-warehouse",
+    "cnpj-airflow",
+    "cnpj-monitoring",
+    "cnpj-grafana",
+    "cnpj-argo-demo",
 )
 
 
@@ -580,6 +589,45 @@ def smoke_observability(paths: LabPaths) -> str:
     )
 
 
+def smoke_argo(paths: LabPaths) -> str:
+    """Verify Argo CD UI on 18443 and the App-of-Apps Applications in `argocd`."""
+    base_url = "http://127.0.0.1:18443"
+    deadline = time.monotonic() + 60
+    healthy = False
+    while time.monotonic() < deadline:
+        try:
+            resp = httpx.get(f"{base_url}/healthz?full=true", timeout=10.0)
+            if resp.status_code == 200:
+                healthy = True
+                break
+        except httpx.HTTPError:
+            pass
+        time.sleep(2)
+    if not healthy:
+        raise LabError("Argo CD UI /healthz did not return HTTP 200 on http://127.0.0.1:18443")
+
+    ver_resp = httpx.get(f"{base_url}/api/version", timeout=10.0)
+    ver_resp.raise_for_status()
+    ver_data = ver_resp.json()
+    api_version = str(ver_data.get("Version") or ver_data.get("version") or "unknown")
+
+    raw = _kubectl(
+        paths,
+        ["-n", "argocd", "get", "applications.argoproj.io", "-o", "json"],
+    ).stdout
+    payload = json.loads(raw or "{}")
+    names = {
+        str(item.get("metadata", {}).get("name"))
+        for item in payload.get("items", [])
+        if isinstance(item, dict)
+    }
+    missing = sorted(set(ARGO_APPLICATIONS) - names)
+    if missing:
+        raise LabError(f"Argo CD Applications missing: {missing}")
+
+    return f"argo: Argo CD {api_version} healthy; {len(ARGO_APPLICATIONS)} Applications present"
+
+
 def run_smoke(paths: LabPaths, target: SmokeTarget = "pipeline") -> list[str]:
     """Run smoke checks for Aula 5 targets and return summary lines."""
     verify_kubeconfig(paths.kubeconfig)
@@ -589,6 +637,7 @@ def run_smoke(paths: LabPaths, target: SmokeTarget = "pipeline") -> list[str]:
         "pipeline": smoke_pipeline,
         "backfill": smoke_backfill,
         "observability": smoke_observability,
+        "argo": smoke_argo,
     }
     if target not in runners:
         raise LabError(

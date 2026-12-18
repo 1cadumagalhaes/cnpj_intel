@@ -267,6 +267,7 @@ migrateDatabaseJob:
   ttlSecondsAfterFinished: 300
   jobAnnotations:
     argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
   resources:
     requests:
       cpu: 100m
