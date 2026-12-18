@@ -1103,18 +1103,21 @@ def test_deploy_argo_ensures_secrets_ui_workflows_and_root_app(
         "apply_k8s_secret",
         lambda _kc, _ctx, namespace, name, _data: applied_secrets.append((namespace, name)),
     )
-    monkeypatch.setattr(
-        lab_deploy,
-        "_kubectl",
-        lambda _paths, args, **_kwargs: (
-            kubectl_args.append(list(args)) or _proc(0, stdout="apiVersion: v1\nkind: List\n")
-        ),
-    )
-    monkeypatch.setattr(
-        lab_deploy,
-        "_rollout_status",
-        lambda _paths, namespace, resource, **_kwargs: rollouts.append((namespace, resource)),
-    )
+    events: list[tuple[str, object]] = []
+
+    def fake_kubectl(
+        _paths: LabPaths, args: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        kubectl_args.append(list(args))
+        events.append(("kubectl", " ".join(args)))
+        return _proc(0, stdout="apiVersion: v1\nkind: List\n")
+
+    def fake_rollout(_paths: LabPaths, namespace: str, resource: str, **_kwargs: object) -> None:
+        rollouts.append((namespace, resource))
+        events.append(("rollout", f"{namespace}/{resource}"))
+
+    monkeypatch.setattr(lab_deploy, "_kubectl", fake_kubectl)
+    monkeypatch.setattr(lab_deploy, "_rollout_status", fake_rollout)
 
     lab_deploy.deploy_argo(paths, secrets)
 
@@ -1132,10 +1135,12 @@ def test_deploy_argo_ensures_secrets_ui_workflows_and_root_app(
     ]
     names = [Path(item).name for item in applied]
     assert names[0] == "argocd-install.yaml"
-    assert names[1] == "argocd-ui.yaml"
     assert names[-2:] == ["executor-rbac.yaml", "root-app.yaml"]
     assert any(name.startswith("workflows-") for name in names)
     assert not any("demo/namespace.yaml" in item for item in applied)
+    ui_apply = next(args for args in kubectl_args if "argocd-ui.yaml" in " ".join(args))
+    assert "--server-side" in ui_apply
+    assert "--force-conflicts" in ui_apply
     assert ["-n", "argocd", "rollout", "restart", "deployment/argocd-server"] in kubectl_args
     waits = [args for args in kubectl_args if "wait" in args]
     assert any("--for=condition=Available" in args for args in waits)
@@ -1143,7 +1148,30 @@ def test_deploy_argo_ensures_secrets_ui_workflows_and_root_app(
     assert rollouts == [
         ("argocd", "deployment/argocd-server"),
         ("argocd", "statefulset/argocd-application-controller"),
+        ("argocd", "deployment/argocd-server"),
     ]
+
+    def idx(kind: str, needle: str) -> int:
+        for i, (ev_kind, detail) in enumerate(events):
+            if ev_kind == kind and needle in str(detail):
+                return i
+        raise AssertionError(f"event {kind}:{needle} not found: {events}")
+
+    install_i = idx("kubectl", "argocd-install.yaml")
+    wait_i = idx("kubectl", "--for=condition=Available")
+    first_rollout_i = idx("rollout", "argocd/deployment/argocd-server")
+    controller_i = idx("rollout", "argocd/statefulset/argocd-application-controller")
+    ui_i = idx("kubectl", "argocd-ui.yaml")
+    restart_i = idx("kubectl", "rollout restart deployment/argocd-server")
+    second_rollout_i = max(
+        i
+        for i, (ev_kind, detail) in enumerate(events)
+        if ev_kind == "rollout" and detail == "argocd/deployment/argocd-server"
+    )
+    root_i = idx("kubectl", "root-app.yaml")
+
+    assert install_i < wait_i < first_rollout_i < controller_i < ui_i < restart_i
+    assert restart_i < second_rollout_i < root_i
 
 
 def test_smoke_argo_checks_ui_applications_and_workflow(
@@ -1151,6 +1179,11 @@ def test_smoke_argo_checks_ui_applications_and_workflow(
 ) -> None:
     paths = LabPaths.from_root(tmp_path)
     urls: list[str] = []
+    session_payloads: list[object] = []
+    encoded = base64.b64encode(b"argo-admin-pw").decode("ascii")
+    secret_encoded = encoded
+    session_status = 200
+    session_body: dict[str, object] = {"token": "jwt-session-token"}
 
     def fake_get(url: str, **_kwargs: object) -> _FakeResponse:
         urls.append(url)
@@ -1160,7 +1193,13 @@ def test_smoke_argo_checks_ui_applications_and_workflow(
             return _FakeResponse({"Version": "v3.6.4"})
         raise AssertionError(f"unexpected Argo CD URL: {url}")
 
+    def fake_post(url: str, **_kwargs: object) -> _FakeResponse:
+        assert url == "http://127.0.0.1:18443/api/v1/session"
+        session_payloads.append(_kwargs.get("json"))
+        return _FakeResponse(session_body, status_code=session_status)
+
     monkeypatch.setattr(lab_smoke.httpx, "get", fake_get)
+    monkeypatch.setattr(lab_smoke.httpx, "post", fake_post)
 
     applications = {
         "items": [
@@ -1176,9 +1215,14 @@ def test_smoke_argo_checks_ui_applications_and_workflow(
         ]
     }
 
+    kubectl_calls: list[list[str]] = []
+
     def fake_kubectl(
         _paths: LabPaths, args: list[str], **_kwargs: object
     ) -> subprocess.CompletedProcess[str]:
+        kubectl_calls.append(list(args))
+        if "argocd-initial-admin-secret" in args:
+            return _proc(0, stdout=secret_encoded)
         if args[:2] == ["-n", "argocd"]:
             return _proc(0, stdout=json.dumps(applications))
         if args[:2] == ["create", "-n"]:
@@ -1196,10 +1240,37 @@ def test_smoke_argo_checks_ui_applications_and_workflow(
     summary = smoke_argo(paths)
     assert "http://127.0.0.1:18443/healthz?full=true" in urls
     assert "http://127.0.0.1:18443/api/version" in urls
+    assert session_payloads == [{"username": "admin", "password": "argo-admin-pw"}]
+    assert any("argocd-initial-admin-secret" in args for args in kubectl_calls)
     assert "v3.6.4" in summary
     assert "6 Applications" in summary
     assert "Workflow smoke-wf Succeeded" in summary
+    assert "argo-admin-pw" not in summary
+    assert "jwt-session-token" not in summary
 
+    # falha de autenticação (HTTP não-200)
+    session_status = 401
+    session_body = {"error": "invalid credentials"}
+    with pytest.raises(LabError, match="api/v1/session"):
+        smoke_argo(paths)
+
+    # resposta sem token
+    session_status = 200
+    session_body = {}
+    with pytest.raises(LabError, match="token"):
+        smoke_argo(paths)
+    session_body = {"token": "jwt-session-token"}
+
+    # segredo ausente/vazio ou base64 inválido
+    secret_encoded = ""
+    with pytest.raises(LabError, match="argocd-initial-admin-secret"):
+        smoke_argo(paths)
+    secret_encoded = "!!!not-base64!!!"  # noqa: S105 - valor inválido de propósito
+    with pytest.raises(LabError, match="base64"):
+        smoke_argo(paths)
+    secret_encoded = encoded
+
+    # aplicações faltando
     applications["items"] = applications["items"][:-1]
     with pytest.raises(LabError, match="cnpj-argo-demo"):
         smoke_argo(paths)
