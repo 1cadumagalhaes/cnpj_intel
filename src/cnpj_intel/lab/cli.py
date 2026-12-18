@@ -25,7 +25,7 @@ from cnpj_intel.lab.config import (
     assert_no_symlinks,
     run_cmd,
 )
-from cnpj_intel.lab.deploy import deploy_modules
+from cnpj_intel.lab.deploy import deploy_modules, resolve_modules
 from cnpj_intel.lab.preflight import (
     format_preflight_human,
     format_preflight_json,
@@ -34,6 +34,13 @@ from cnpj_intel.lab.preflight import (
 )
 from cnpj_intel.lab.secrets import SECRET_GENERATORS
 from cnpj_intel.lab.smoke import SmokeTarget, run_smoke
+from cnpj_intel.lab.tailnet import (
+    disable_serve,
+    enable_serve,
+    ports_for_modules,
+    tailnet_dns_name,
+    tailnet_urls,
+)
 
 app = typer.Typer(
     name="cnpj-lab",
@@ -199,6 +206,43 @@ def smoke(
         _fail(exc)
     for line in summaries:
         typer.echo(f"[PASS] {line}")
+
+
+@app.command("tailnet")
+def tailnet(
+    modules: Annotated[
+        str,
+        typer.Option(
+            "--modules",
+            help="Módulos cujas portas serão publicadas (core, all ou lista separada por vírgula).",
+        ),
+    ] = "core,observability",
+    off: Annotated[
+        bool,
+        typer.Option(
+            "--off",
+            help="Remover as exposições HTTPS da tailnet em vez de criá-las.",
+        ),
+    ] = False,
+) -> None:
+    """Publicar Airflow, WhoDB, Grafana e Prometheus na tailnet via `tailscale serve`."""
+    try:
+        ports = ports_for_modules(resolve_modules(modules))
+        dns_name = tailnet_dns_name()
+        if off:
+            disable_serve(ports)
+            typer.echo("Exposições removidas da tailnet:")
+            for label, url in tailnet_urls(ports, dns_name):
+                typer.echo(f"- {label}: {url}")
+            return
+        enable_serve(ports)
+    except LabError as exc:
+        _fail(exc)
+
+    typer.echo(f"=== Tailnet ({dns_name}) ===")
+    for label, url in tailnet_urls(ports, dns_name):
+        typer.echo(f"- {label}: {url}")
+    typer.echo("\nSenhas locais: `uv run cnpj-lab status --show-passwords`")
 
 
 @app.command("status")
