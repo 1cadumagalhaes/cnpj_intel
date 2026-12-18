@@ -14,6 +14,7 @@ import yaml
 from cnpj_intel.lab import cluster as lab_cluster
 from cnpj_intel.lab import deploy as lab_deploy
 from cnpj_intel.lab import smoke as lab_smoke
+from cnpj_intel.lab import tailnet as lab_tailnet
 from cnpj_intel.lab.cluster import render_k3d_config
 from cnpj_intel.lab.config import (
     KUBE_CLUSTER,
@@ -47,6 +48,13 @@ from cnpj_intel.lab.smoke import (
     smoke_observability,
     smoke_pipeline,
     smoke_warehouse,
+)
+from cnpj_intel.lab.tailnet import (
+    disable_serve,
+    enable_serve,
+    ports_for_modules,
+    tailnet_dns_name,
+    tailnet_urls,
 )
 
 
@@ -1019,3 +1027,97 @@ def test_smoke_observability_fails_when_health_metric_stays_zero(
 
     with pytest.raises(LabError, match="kube_node_status_condition"):
         smoke_observability(paths)
+
+
+# --- tailnet (tailscale serve) -------------------------------------------------
+
+
+def test_ports_for_modules_follows_requested_order() -> None:
+    assert ports_for_modules(["airflow", "warehouse"]) == [18080, 18081]
+    assert ports_for_modules(["warehouse", "observability"]) == [18081, 13000, 19090]
+
+
+def test_ports_for_modules_rejects_modules_without_ports() -> None:
+    with pytest.raises(LabError, match="Nenhum módulo selecionado"):
+        ports_for_modules(["keda", "argo"])
+
+
+def test_tailnet_dns_name_strips_trailing_dot(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = json.dumps(
+        {"BackendState": "Running", "Self": {"DNSName": "desktop-1.tail2f4647.ts.net."}}
+    )
+    monkeypatch.setattr(lab_tailnet, "run_cmd", lambda *_a, **_k: _proc(stdout=payload))
+
+    assert tailnet_dns_name() == "desktop-1.tail2f4647.ts.net"
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        ({"BackendState": "NeedsLogin", "Self": {"DNSName": "host.ts.net."}}, "não está conectado"),
+        ({"BackendState": "Running", "Self": {}}, "sem DNSName"),
+        ({"BackendState": "Running"}, "sem DNSName"),
+    ],
+)
+def test_tailnet_dns_name_rejects_unusable_status(
+    payload: dict[str, object], match: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lab_tailnet, "run_cmd", lambda *_a, **_k: _proc(stdout=json.dumps(payload)))
+
+    with pytest.raises(LabError, match=match):
+        tailnet_dns_name()
+
+
+def test_enable_serve_publishes_each_port_over_https(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[list[str]] = []
+
+    def fake_run_cmd(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured.append(list(cmd))
+        return _proc(0)
+
+    monkeypatch.setattr(lab_tailnet, "run_cmd", fake_run_cmd)
+
+    enable_serve([18080, 18081])
+
+    assert captured == [
+        [
+            "tailscale",
+            "serve",
+            "--bg",
+            "--yes",
+            "--https=18080",
+            "http://127.0.0.1:18080",
+        ],
+        [
+            "tailscale",
+            "serve",
+            "--bg",
+            "--yes",
+            "--https=18081",
+            "http://127.0.0.1:18081",
+        ],
+    ]
+
+
+def test_disable_serve_turns_off_each_port_without_failing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[tuple[list[str], bool]] = []
+
+    def fake_run_cmd(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured.append((list(cmd), bool(kwargs.get("check", True))))
+        return _proc(1, stderr="not served")
+
+    monkeypatch.setattr(lab_tailnet, "run_cmd", fake_run_cmd)
+
+    disable_serve([13000])
+
+    assert captured == [(["tailscale", "serve", "--https=13000", "off"], False)]
+
+
+def test_tailnet_urls_labels_known_ports() -> None:
+    assert tailnet_urls([18080, 13000, 9999], "host.ts.net") == [
+        ("Airflow UI / API", "https://host.ts.net:18080"),
+        ("Grafana", "https://host.ts.net:13000"),
+        ("porta 9999", "https://host.ts.net:9999"),
+    ]
