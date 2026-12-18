@@ -8,3 +8,27 @@ images:
     digest: sha256:7f886a22ed526562d887c132883d99bbef7575d2db7bf123440e59305a65d73f
   - name: quay.io/argoproj/workflow-controller
     digest: sha256:a6f0bdc079aef5b1ff0fe2c02239585228ec668850fa0747c7c93bd1be59ddca
+patches:
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: argo-server
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: argo-server
+      spec:
+        template:
+          spec:
+            containers:
+              - name: argo-server
+                args:
+                  - server
+                  - --namespaced
+                  - --auth-mode=server
+                  - --secure=false
+                readinessProbe:
+                  httpGet:
+                    scheme: HTTP

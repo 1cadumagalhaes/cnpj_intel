@@ -17,6 +17,7 @@ Quando o laboratório estiver no ar (`uv run cnpj-lab up --modules all` ou módu
 | **Grafana** | `http://127.0.0.1:13000/d/cnpj-demo` | Usuário `admin`; senha em `.local/secrets/grafana-admin-password`. Também `/d/airflow-health`, `/d/kubernetes-health` e `/d/postgres-health` |
 | **Prometheus** | `http://127.0.0.1:19090` | Métricas StatsD, `kube-state-metrics`, `postgres-exporter` e kubelet; regras de alerta de CNPJ, Airflow, Kubernetes e PostgreSQL |
 | **Argo CD UI** | `http://127.0.0.1:18443` | Usuário `admin`; senha inicial no Secret `argocd/argocd-initial-admin-secret` (impressa por `cnpj-lab status --show-passwords`) |
+| **Argo Workflows UI** | `http://127.0.0.1:12746` | Sem login (`--auth-mode=server --secure=false`, acesso HTTP local) |
 | **Registry OCI local** | `127.0.0.1:5111` | Espelho interno dentro do `k3s`: `k3d-cnpj-registry.localhost:5000` |
 | **PostgreSQL interno** | `postgres.data.svc.cluster.local:5432` | Bancos isolados: `airflow`, `warehouse`, `keda_queue` |
 
@@ -30,7 +31,7 @@ uv run cnpj-lab status --show-passwords
 
 ### Acesso pela tailnet (outra máquina / navegador do Windows)
 
-Para abrir Airflow, WhoDB, Grafana, Prometheus e a UI do Argo CD (`18443`) de outro dispositivo do seu tailnet (inclusive o navegador do Windows quando o lab roda no WSL2), publique as portas com `tailscale serve` — HTTPS por porta, sem expor nada na internet:
+Para abrir Airflow, WhoDB, Grafana, Prometheus, a UI do Argo CD (`18443`) e a UI do Argo Workflows (`12746`) de outro dispositivo do seu tailnet (inclusive o navegador do Windows quando o lab roda no WSL2), publique as portas com `tailscale serve` — HTTPS por porta, sem expor nada na internet:
 
 ```bash
 # Cria/atualiza as exposições (idempotente) e imprime as URLs (padrão: core,observability,argo)
@@ -401,7 +402,7 @@ O repositório executa três jobs automáticos a cada `push` ou `pull_request` e
      - `apache-airflow/airflow` (`1.22.0`) com `infra/airflow/values.yaml` e com o overlay `infra/airflow/values-git-bundle.yaml`;
      - `kedacore/keda` (`2.17.2`) com `infra/keda/values.yaml`;
      - `grafana/grafana` (`8.11.3`) com `infra/observability/grafana-values.yaml`.
-   - Valida com `kubeconform -strict` todos os manifestos raw (`infra/warehouse/*.yaml`, `infra/fundamentals/namespace.yaml`, `infra/keda/workloads.yaml`, `infra/observability/prometheus.yaml`, `infra/observability/kube-state-metrics.yaml`, `infra/observability/postgres-exporter.yaml`, `infra/observability/dashboards.yaml`, `infra/argo/demo/namespace.yaml`, `infra/argo/executor-rbac.yaml`, `infra/argo/argocd-ui.yaml`) e valida os CRDs do GitOps com `kubeconform -strict -ignore-missing-schemas` (`infra/argo/root-app.yaml`, `infra/argo/apps/*.yaml`).
+   - Valida com `kubeconform -strict` todos os manifestos raw (`infra/warehouse/*.yaml`, `infra/fundamentals/namespace.yaml`, `infra/keda/workloads.yaml`, `infra/observability/prometheus.yaml`, `infra/observability/kube-state-metrics.yaml`, `infra/observability/postgres-exporter.yaml`, `infra/observability/dashboards.yaml`, `infra/argo/demo/namespace.yaml`, `infra/argo/executor-rbac.yaml`, `infra/argo/argocd-ui.yaml`, `infra/argo/argo-workflows-ui.yaml`) e valida os CRDs do GitOps com `kubeconform -strict -ignore-missing-schemas` (`infra/argo/root-app.yaml`, `infra/argo/apps/*.yaml`).
 3. **`docker-build`:** valida o build da imagem OCI a partir do `Dockerfile`.
 
 Para rodar a mesma verificação Python localmente antes de abrir PR:
@@ -420,6 +421,10 @@ uv run cnpj-lab up --modules argo
 
 O Argo CD é exposto em `http://127.0.0.1:18443` (`infra/argo/argocd-ui.yaml`: ConfigMap `argocd-cmd-params-cm` com `server.insecure: "true"` e Service `argocd-ui` `LoadBalancer` `8443 → 8080`, publicado pelo mapeamento `18443:8443` do `infra/k3d/cluster.yaml`). A senha inicial do usuário `admin` fica no Secret `argocd/argocd-initial-admin-secret` e aparece em `uv run cnpj-lab status --show-passwords`.
 
+A Web UI do Argo Workflows é exposta em `http://127.0.0.1:12746` sem login (`--auth-mode=server --secure=false` e `readinessProbe.httpGet.scheme: HTTP` via patch em `infra/argo/workflows-install/kustomization.yaml`, Service `argo-workflows-ui` `LoadBalancer` `2746 → 2746` em `infra/argo/argo-workflows-ui.yaml` e mapeamento `12746:2746` em `infra/k3d/cluster.yaml`).
+
+> **Nota de upgrade (cluster criado na Aula 5):** o mapeamento da porta `12746:2746` no loadbalancer do `k3d` exige recriar o cluster com `uv run cnpj-lab down && uv run cnpj-lab up --modules all` (ou, temporariamente sem recriar o cluster, rodar `kubectl -n argo port-forward svc/argo-workflows-ui 12746:2746`).
+
 O GitOps é um **App-of-Apps**:
 
 - `infra/argo/root-app.yaml` — Application `cnpj-platform` sincroniza `infra/argo/apps` do branch corrente;
@@ -428,7 +433,7 @@ O GitOps é um **App-of-Apps**:
 
 O `migrateDatabaseJob` do Airflow leva `argocd.argoproj.io/hook: Sync` e `argocd.argoproj.io/hook-delete-policy: BeforeHookCreation`, então cada sync recria o Job de migração.
 
-Valide a saúde da UI do Argo CD, as 6 Applications do App-of-Apps e execute o workflow `infra/argo/workflow-smoke.yaml` (que imprime `argo-workflows-local-proof: ok` sob `PodSecurity restricted`):
+Valide a saúde da UI do Argo CD, da Web UI do Argo Workflows (`12746`), as 6 Applications do App-of-Apps e execute o workflow `infra/argo/workflow-smoke.yaml` (que imprime `argo-workflows-local-proof: ok` sob `PodSecurity restricted`):
 
 ```bash
 uv run cnpj-lab smoke --target argo

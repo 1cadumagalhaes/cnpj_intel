@@ -406,7 +406,7 @@ def _ensure_platform_secrets(paths: LabPaths, secrets: Mapping[str, str]) -> Non
 
 
 def deploy_argo(paths: LabPaths, secrets: Mapping[str, str] | None = None) -> None:
-    """Install Argo CD v3.6.4 + Argo Workflows v4.1.7, expose UI 18443, apply GitOps root."""
+    """Install Argo CD v3.6.4 + Argo Workflows v4.1.7, expose UIs 18443/12746, apply GitOps root."""
     assert_safe_local_tree(paths, paths.argo_cache)
     paths.argo_cache.mkdir(parents=True, exist_ok=True)
 
@@ -475,9 +475,20 @@ def deploy_argo(paths: LabPaths, secrets: Mapping[str, str] | None = None) -> No
     _kubectl(paths, ["apply", "-f", str(paths.root / "infra/argo/executor-rbac.yaml")])
     _kubectl(
         paths,
+        [
+            "apply",
+            "--server-side",
+            "--force-conflicts",
+            "-f",
+            str(paths.root / "infra/argo/argo-workflows-ui.yaml"),
+        ],
+    )
+    _kubectl(
+        paths,
         ["wait", "--for=condition=Available", "deployment", "--all", "-n", "argo", "--timeout=5m"],
         timeout=310,
     )
+    _rollout_status(paths, "argo", "deployment/argo-server")
     _kubectl(paths, ["apply", "-f", str(paths.root / "infra/argo/root-app.yaml")])
 
 

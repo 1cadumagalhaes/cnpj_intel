@@ -31,6 +31,7 @@ LOCAL_URLS: tuple[tuple[str, str], ...] = (
     ("Grafana", "http://127.0.0.1:13000"),
     ("Prometheus", "http://127.0.0.1:19090"),
     ("Argo CD UI", "http://127.0.0.1:18443"),
+    ("Argo Workflows UI", "http://127.0.0.1:12746"),
     ("Local Registry", f"http://127.0.0.1:{REGISTRY_PORT}"),
 )
 

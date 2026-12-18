@@ -726,7 +726,7 @@ def smoke_observability(paths: LabPaths) -> str:
 
 
 def smoke_argo(paths: LabPaths) -> str:
-    """Verify Argo CD UI 18443, App-of-Apps Applications, and run the Argo Workflow smoke."""
+    """Verify Argo CD UI 18443, Argo Workflows UI 12746, App-of-Apps, and Workflow smoke."""
     base_url = "http://127.0.0.1:18443"
     deadline = time.monotonic() + 60
     healthy = False
@@ -781,6 +781,28 @@ def smoke_argo(paths: LabPaths) -> str:
     missing = sorted(set(ARGO_APPLICATIONS) - names)
     if missing:
         raise LabError(f"Argo CD Applications missing: {missing}")
+
+    wf_ui_url = "http://127.0.0.1:12746"
+    wf_deadline_ui = time.monotonic() + 60
+    wf_ui_healthy = False
+    while time.monotonic() < wf_deadline_ui:
+        try:
+            wf_resp = httpx.get(f"{wf_ui_url}/", timeout=10.0)
+            if wf_resp.status_code == 200:
+                wf_ui_healthy = True
+                break
+        except httpx.HTTPError:
+            pass
+        time.sleep(2)
+    if not wf_ui_healthy:
+        raise LabError(
+            "Argo Workflows UI did not become healthy on http://127.0.0.1:12746 within 60s"
+        )
+
+    wf_ver_resp = httpx.get(f"{wf_ui_url}/api/v1/version", timeout=10.0)
+    wf_ver_resp.raise_for_status()
+    wf_ver_data = wf_ver_resp.json()
+    wf_version = str(wf_ver_data.get("version") or wf_ver_data.get("Version") or "unknown")
 
     created = json.loads(
         _kubectl(
@@ -837,6 +859,7 @@ def smoke_argo(paths: LabPaths) -> str:
     return (
         f"argo: Argo CD {api_version} healthy; admin login OK; "
         f"{len(ARGO_APPLICATIONS)} Applications present; "
+        f"Argo Workflows {wf_version} UI OK; "
         f"Workflow {wf_name} Succeeded (proof ok)"
     )
 
